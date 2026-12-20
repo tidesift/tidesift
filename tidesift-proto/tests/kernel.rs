@@ -136,16 +136,23 @@ impl ColumnBatch for TradeBatch {
 }
 
 #[derive(Default)]
-struct TradeRowBuffer {
+struct TradeRowWriter {
   trade_id: Option<u64>,
   exchange_ts: Option<Timestamp>,
   price: Option<i128>,
   size: Option<i128>,
 }
 
-impl ColumnWriter for TradeRowBuffer {
+struct TradeRowReader {
+  trade_id: Option<u64>,
+  exchange_ts: Option<Timestamp>,
+  price: Option<i128>,
+  size: Option<i128>,
+}
+
+impl ColumnWriter for TradeRowWriter {
   type Dialect = dialect::DuckDb;
-  type Output = Self;
+  type Output = TradeRowReader;
   type Error = &'static str;
 
   fn invalid_value(_: &ColumnName, reason: &'static str) -> Self::Error {
@@ -245,14 +252,19 @@ impl ColumnWriter for TradeRowBuffer {
       && self.price.is_some()
       && self.size.is_some()
     {
-      Ok(self)
+      Ok(TradeRowReader {
+        trade_id: self.trade_id,
+        exchange_ts: self.exchange_ts,
+        price: self.price,
+        size: self.size,
+      })
     } else {
       Err("incomplete trade row")
     }
   }
 }
 
-impl ColumnReader for TradeRowBuffer {
+impl ColumnReader for TradeRowReader {
   type Dialect = dialect::DuckDb;
   type Error = &'static str;
 
@@ -354,7 +366,7 @@ impl ColumnReader for TradeRowBuffer {
 }
 
 fn roundtrip_oltp<R: Record>(record: &R) -> Result<R, &'static str> {
-  let mut writer = TradeRowBuffer::default();
+  let mut writer = TradeRowWriter::default();
   record.write_columns(&mut writer)?;
   let mut reader = writer.finish()?;
   let decoded = R::read_columns(&mut reader)?;
@@ -365,7 +377,7 @@ fn roundtrip_oltp<R: Record>(record: &R) -> Result<R, &'static str> {
 fn roundtrip_olap_batch<B: ColumnBatch>(batch: &B) -> Result<Vec<B::Row>, &'static str> {
   let mut out = Vec::with_capacity(batch.len());
   for idx in 0..batch.len() {
-    let mut writer = TradeRowBuffer::default();
+    let mut writer = TradeRowWriter::default();
     assert!(batch.write_row(idx, &mut writer)?);
     let mut reader = writer.finish()?;
     out.push(B::Row::read_columns(&mut reader)?);

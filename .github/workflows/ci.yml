@@ -182,6 +182,10 @@ jobs:
           - thumbv6m-none-eabi
           - thumbv7em-none-eabihf
     runs-on: ubuntu-latest
+    env:
+      # `jiff` pulls in `portable-atomic` on targets without pointer-width CAS (`thumbv6m`);
+      # libraries must not force a `portable-atomic` strategy, so CI supplies it for this target.
+      RUSTFLAGS: "-Dwarnings -C debuginfo=0 -C codegen-units=16 ${{ matrix.target == 'thumbv6m-none-eabi' && '--cfg portable_atomic_unsafe_assume_single_core' || '' }}"
     steps:
       - uses: actions/checkout@v7
       - name: Cache cargo build and registry

@@ -90,15 +90,21 @@ impl Record for PositionSnapshot {
 }
 
 #[derive(Default)]
-struct PositionSlotCodec {
+struct PositionWriter {
   account_id: Option<u64>,
   size_lot: Option<i64>,
   updated_at: Option<Timestamp>,
 }
 
-impl ColumnWriter for PositionSlotCodec {
+struct PositionReader {
+  account_id: Option<u64>,
+  size_lot: Option<i64>,
+  updated_at: Option<Timestamp>,
+}
+
+impl ColumnWriter for PositionWriter {
   type Dialect = dialect::Memory;
-  type Output = Self;
+  type Output = PositionReader;
   type Error = &'static str;
 
   fn invalid_value(_name: &ColumnName, reason: &'static str) -> Self::Error {
@@ -181,14 +187,18 @@ impl ColumnWriter for PositionSlotCodec {
   }
   fn finish(self) -> Result<Self::Output, Self::Error> {
     if self.account_id.is_some() && self.size_lot.is_some() && self.updated_at.is_some() {
-      Ok(self)
+      Ok(PositionReader {
+        account_id: self.account_id,
+        size_lot: self.size_lot,
+        updated_at: self.updated_at,
+      })
     } else {
       Err("incomplete record")
     }
   }
 }
 
-impl ColumnReader for PositionSlotCodec {
+impl ColumnReader for PositionReader {
   type Dialect = dialect::Memory;
   type Error = &'static str;
 
@@ -296,7 +306,7 @@ fn record_roundtrip_and_timestamped() {
   assert_eq!(*original.id(), 77);
   assert_eq!(original.event_time(), ts);
 
-  let mut writer = PositionSlotCodec::default();
+  let mut writer = PositionWriter::default();
   original.write_columns(&mut writer).unwrap();
   let mut reader = writer.finish().unwrap();
   let decoded = PositionSnapshot::read_columns(&mut reader).unwrap();

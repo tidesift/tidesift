@@ -483,13 +483,14 @@ fn const_schema_and_column_lookup() {
   ];
   const SCHEMA: RecordSchema = RecordSchema::new(TableName::new("trades"), COLS);
 
-  assert_eq!(SCHEMA.table(), "trades");
-  assert_eq!(SCHEMA.columns().len(), 3);
-  let price = SCHEMA.column("price").unwrap();
+  let schema = SCHEMA;
+  assert_eq!(schema.table(), "trades");
+  assert_eq!(schema.columns().len(), 3);
+  let price = schema.column("price").unwrap();
   assert_eq!(price.column_type(), ColumnType::Decimal(PRICE_SPEC));
   assert!(!price.is_nullable());
-  assert!(SCHEMA.column("note").unwrap().is_nullable());
-  assert!(SCHEMA.column("missing").is_none());
+  assert!(schema.column("note").unwrap().is_nullable());
+  assert!(schema.column("missing").is_none());
   assert_eq!(
     std::format!("{}", ColumnType::FixedBytes(16)),
     "fixed_bytes(16)"

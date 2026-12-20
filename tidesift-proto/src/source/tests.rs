@@ -189,8 +189,8 @@ fn composite_source_supports_three_nested_venues() {
     1u64,
     'a',
   )))]);
-  let s2 = MockSource::new([Ok(SourceItem::Continuity(
-    ContinuityEvent::<u32>::SnapshotResync,
+  let s2 = MockSource::new([Ok(SourceItem::<u32, ()>::Continuity(
+    ContinuityEvent::SnapshotResync,
   ))]);
   let s3 = MockSource::new([Ok(SourceItem::Event(EventEnvelope::new(
     None,
