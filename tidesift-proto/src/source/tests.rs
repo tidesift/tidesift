@@ -910,7 +910,8 @@ mod async_tests {
 
     // 2. Three-leaf composite with an immediately exhausted middle branch: 1:1 service and 1 poll.
     let mut trio_eof =
-      CompositeSource::new(make_ready(1, 4), StrictAsyncSource::new(0, [])).join(make_ready(3, 4));
+      CompositeSource::new(make_ready(1, 4), StrictAsyncSource::<u64, u8>::new(0, []))
+        .join(make_ready(3, 4));
     let mut trio_eof_out = std::vec::Vec::new();
     while let Some(branch) = drive(trio_eof.next_item_async()).unwrap() {
       let id = match branch {
