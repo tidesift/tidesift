@@ -42,7 +42,7 @@ impl<C: Checkpoint, E> MarketSource for MockSource<C, E> {
     Ok(())
   }
 
-  fn next_item(&mut self) -> Result<Option<SourceItem<C, E>>, Self::Error> {
+  fn next_item(&mut self) -> NextItem<C, E, Self::Error> {
     match self.items.pop_front() {
       Some(Ok(item)) => Ok(Some(item)),
       Some(Err(err)) => Err(err),
@@ -258,7 +258,7 @@ mod async_tests {
       core::future::ready(Ok(()))
     }
 
-    fn next_item(&mut self) -> impl Future<Output = Result<Option<SourceItem<C, E>>, Self::Error>> {
+    fn next_item(&mut self) -> impl Future<Output = NextItem<C, E, Self::Error>> {
       let mut remaining_pending = self.pending_polls_per_item;
       core::future::poll_fn(move |_cx| {
         if remaining_pending > 0 {

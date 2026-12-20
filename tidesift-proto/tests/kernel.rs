@@ -7,8 +7,9 @@ use std::collections::VecDeque;
 use tidesift_proto::{
   Checkpoint, ClonePolicy, ColumnBatch, ColumnDef, ColumnName, ColumnReader, ColumnType,
   ColumnWriter, Columnar, CompositeSource, ContinuityEvent, DecimalSpec, EventEnvelope, FieldName,
-  GapInfo, GapReason, IdCow, Identifiable, MarketSource, PipelineName, Record, RecordSchema,
-  SourceItem, TableName, Timestamp, Timestamped, VenueBranch, cower, dialect, time::civil,
+  GapInfo, GapReason, IdCow, Identifiable, MarketSource, NextItem, PipelineName, Record,
+  RecordSchema, SourceItem, TableName, Timestamp, Timestamped, VenueBranch, cower, dialect,
+  time::civil,
 };
 
 const TRADE_TABLE: TableName = TableName::new("trades");
@@ -54,7 +55,7 @@ impl Record for Trade {
   const TABLE: TableName = TRADE_TABLE;
 
   fn schema() -> RecordSchema {
-    RecordSchema::new(Self::TABLE, TRADE_COLUMNS)
+    RecordSchema::new(TRADE_TABLE, TRADE_COLUMNS)
   }
 
   fn write_columns<W: ColumnWriter>(&self, writer: &mut W) -> Result<(), W::Error> {
@@ -441,7 +442,7 @@ fn const_durable_names_and_composite_source_end_to_end() {
       Ok(())
     }
 
-    fn next_item(&mut self) -> Result<Option<SourceItem<C, E>>, Self::Error> {
+    fn next_item(&mut self) -> NextItem<C, E, Self::Error> {
       Ok(self.0.pop_front())
     }
   }
@@ -582,9 +583,7 @@ fn async_market_source_public_api() {
       ready(Ok(()))
     }
 
-    fn next_item(
-      &mut self,
-    ) -> impl Future<Output = Result<Option<SourceItem<u64, u64>>, Self::Error>> {
+    fn next_item(&mut self) -> impl Future<Output = NextItem<u64, u64, Self::Error>> {
       let item = self
         .0
         .take()

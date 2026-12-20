@@ -370,6 +370,9 @@ impl<L, R> VenueBranch<L, R> {
   }
 }
 
+/// Result returned by [`MarketSource::next_item`] (and `AsyncMarketSource::next_item`).
+pub type NextItem<C, E, Err> = Result<Option<SourceItem<C, E>>, Err>;
+
 /// Synchronous, zero-allocation single-venue market data source contract.
 ///
 /// Covers both live market feeds and historical archive replay sources (such as Parquet replay).
@@ -404,8 +407,7 @@ pub trait MarketSource {
   /// # Errors
   ///
   /// Returns [`Self::Error`] if reading or decoding the next item fails.
-  fn next_item(&mut self)
-  -> Result<Option<SourceItem<Self::Checkpoint, Self::Event>>, Self::Error>;
+  fn next_item(&mut self) -> NextItem<Self::Checkpoint, Self::Event, Self::Error>;
 }
 
 /// Asynchronous single-venue market data source contract using native RPITIT futures.
@@ -443,9 +445,7 @@ pub trait AsyncMarketSource {
   /// lose or corrupt buffered events.
   fn next_item(
     &mut self,
-  ) -> impl core::future::Future<
-    Output = Result<Option<SourceItem<Self::Checkpoint, Self::Event>>, Self::Error>,
-  >;
+  ) -> impl core::future::Future<Output = NextItem<Self::Checkpoint, Self::Event, Self::Error>>;
 }
 
 /// Synchronous polling interface unifying single-venue [`MarketSource`]s and nested
