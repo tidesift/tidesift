@@ -14,13 +14,22 @@ extern crate std;
 pub use cower;
 pub use jiff;
 
+pub mod codec;
+pub mod columnar;
 pub mod id;
 pub mod name;
+pub mod record;
 pub mod source;
 pub mod time;
 
+pub use codec::{
+  ColumnAs, ColumnDef, ColumnReader, ColumnType, ColumnWriter, DecimalSpec, RecordSchema, Same,
+  dialect,
+};
+pub use columnar::{ColumnBatch, Columnar};
 pub use id::{ClonePolicy, CloneStorage, IdCow, Identifiable};
 pub use name::{ColumnName, FieldName, InvalidByte, InvalidNameError, PipelineName, TableName};
+pub use record::{Record, Timestamped};
 #[cfg(feature = "async")]
 #[cfg_attr(docsrs, doc(cfg(feature = "async")))]
 pub use source::{AsyncCompositeError, AsyncCompositeItem, AsyncMarketSource, AsyncSourcePoll};
