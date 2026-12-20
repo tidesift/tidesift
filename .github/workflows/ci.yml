@@ -98,10 +98,10 @@ jobs:
           tool: cargo-hack
       # Kept the same in macos.yml and windows.yml. `--keep-going` reports every failing feature
       # combination in one run instead of stopping at the first.
-      - name: cargo hack clippy --each-feature --tests
-        run: cargo hack clippy --each-feature --tests --keep-going -- -D warnings
-      - name: cargo clippy --all-features --all-targets
-        run: cargo clippy --all-features --all-targets -- -D warnings
+      - name: cargo hack clippy --workspace --each-feature --tests
+        run: cargo hack clippy --workspace --each-feature --tests --keep-going -- -D warnings
+      - name: cargo clippy --workspace --all-features --all-targets
+        run: cargo clippy --workspace --all-features --all-targets -- -D warnings
 
   # The library as a consumer builds it: no dev-dependencies, so no feature one of them would
   # switch on. `--feature-powerset` builds every combination of the crate's features, the empty one
@@ -133,8 +133,8 @@ jobs:
         uses: taiki-e/install-action@v2
         with:
           tool: cargo-hack
-      - name: cargo hack build --feature-powerset
-        run: cargo hack build --feature-powerset --keep-going
+      - name: cargo hack build --workspace --feature-powerset
+        run: cargo hack build --workspace --feature-powerset --keep-going
 
   test:
     name: test
@@ -161,12 +161,12 @@ jobs:
         uses: taiki-e/install-action@v2
         with:
           tool: cargo-hack
-      - name: cargo hack test --feature-powerset
-        run: cargo hack test --feature-powerset --keep-going
+      - name: cargo hack test --workspace --feature-powerset
+        run: cargo hack test --workspace --feature-powerset --keep-going
       # The profile users ship. `debug_assertions` and overflow checks are what separate the two
       # profiles, and a suite that only runs in debug cannot see a divergence between them.
-      - name: cargo test --release --all-features
-        run: cargo test --release --all-features
+      - name: cargo test --workspace --release --all-features
+        run: cargo test --workspace --release --all-features
 
   # A host build cannot show that a crate is `no_std`: `std` is linkable on the host whether or
   # not the crate reaches for it. These targets have no `std`, so a crate that links it does not
@@ -182,6 +182,10 @@ jobs:
           - thumbv6m-none-eabi
           - thumbv7em-none-eabihf
     runs-on: ubuntu-latest
+    env:
+      # `jiff` pulls in `portable-atomic` on targets without pointer-width CAS (`thumbv6m`);
+      # libraries must not force a `portable-atomic` strategy, so CI supplies it for this target.
+      RUSTFLAGS: "-Dwarnings -C debuginfo=0 -C codegen-units=16 ${{ matrix.target == 'thumbv6m-none-eabi' && '--cfg portable_atomic_unsafe_assume_single_core' || '' }}"
     steps:
       - uses: actions/checkout@v7
       - name: Cache cargo build and registry
@@ -198,10 +202,12 @@ jobs:
         run: rustup update stable --no-self-update && rustup default stable
       - name: rustup target add ${{ matrix.target }}
         run: rustup target add ${{ matrix.target }}
-      - name: cargo build --target ${{ matrix.target }} --no-default-features
-        run: cargo build --target ${{ matrix.target }} --no-default-features
-      - name: cargo build --target ${{ matrix.target }} --no-default-features --features alloc
-        run: cargo build --target ${{ matrix.target }} --no-default-features --features alloc
+      - name: cargo build -p tidesift-proto --target ${{ matrix.target }} --no-default-features
+        run: cargo build -p tidesift-proto --target ${{ matrix.target }} --no-default-features
+      - name: cargo build -p tidesift-proto --target ${{ matrix.target }} --no-default-features --features alloc
+        run: cargo build -p tidesift-proto --target ${{ matrix.target }} --no-default-features --features alloc
+      - name: cargo build -p tidesift-proto --target ${{ matrix.target }} --no-default-features --features serde
+        run: cargo build -p tidesift-proto --target ${{ matrix.target }} --no-default-features --features serde
 
   # Every other job runs `rustup update stable`, so without this one the declared MSRV is never
   # exercised and drifts upward unnoticed. The toolchain is READ from Cargo.toml: to move the
@@ -260,12 +266,12 @@ jobs:
           esac
       # `--lib` because the floor is a promise to consumers, who never build dev-dependencies. The
       # last line covers every feature a crate adds later.
-      - name: cargo +${{ steps.msrv.outputs.version }} check --lib, each tier
+      - name: cargo +${{ steps.msrv.outputs.version }} check -p tidesift-proto --lib, each tier
         run: |
-          cargo "+$MSRV" check --lib --no-default-features
-          cargo "+$MSRV" check --lib --no-default-features --features alloc
-          cargo "+$MSRV" check --lib --no-default-features --features std
-          cargo "+$MSRV" check --lib --all-features
+          cargo "+$MSRV" check -p tidesift-proto --lib --no-default-features
+          cargo "+$MSRV" check -p tidesift-proto --lib --no-default-features --features alloc
+          cargo "+$MSRV" check -p tidesift-proto --lib --no-default-features --features std
+          cargo "+$MSRV" check -p tidesift-proto --lib --all-features
 
   doc:
     name: doc
@@ -286,22 +292,22 @@ jobs:
             ${{ runner.os }}-doc-
       - name: Install Rust
         run: rustup update stable --no-self-update && rustup default stable
-      - name: cargo doc --all-features --no-deps
-        run: cargo doc --all-features --no-deps
+      - name: cargo doc --workspace --all-features --no-deps
+        run: cargo doc --workspace --all-features --no-deps
       # The only leg that sees a broken link into a feature-gated item from an ungated one:
       # `--all-features` documents every item, so such a link always resolves there.
-      - name: cargo doc --no-default-features --no-deps
-        run: cargo doc --no-default-features --no-deps
+      - name: cargo doc --workspace --no-default-features --no-deps
+        run: cargo doc --workspace --no-default-features --no-deps
       # The configuration docs.rs builds with. `#[cfg_attr(docsrs, doc(cfg(...)))]` is inert
       # without `--cfg docsrs`, so the two steps above cannot tell a correct attribute from a
       # misapplied one, and a fault only this leg sees is a published-docs failure found after the
       # release. Nightly, because `doc(cfg)` is a nightly feature, as it is on docs.rs.
       - name: Install Rust (nightly, for the docs.rs configuration)
         run: rustup toolchain install nightly --profile minimal --no-self-update
-      - name: cargo +nightly doc --all-features --no-deps, with --cfg docsrs
+      - name: cargo +nightly doc --workspace --all-features --no-deps, with --cfg docsrs
         env:
           RUSTDOCFLAGS: --cfg docsrs -D warnings
-        run: cargo +nightly doc --all-features --no-deps
+        run: cargo +nightly doc --workspace --all-features --no-deps
 
   # A matrix of independent questions, so `fail-fast: false`: one target that cannot build must
   # not cancel the other fourteen and turn them into `fail` in `gh pr checks`.
@@ -341,10 +347,10 @@ jobs:
             ${{ runner.os }}-cross-${{ matrix.target }}-
       - name: Install Rust
         run: rustup update stable --no-self-update && rustup default stable
-      - name: cargo build --all-features --target ${{ matrix.target }}
+      - name: cargo build --workspace --all-features --target ${{ matrix.target }}
         run: |
           rustup target add ${{ matrix.target }}
-          cargo build --all-features --target ${{ matrix.target }}
+          cargo build --workspace --all-features --target ${{ matrix.target }}
 
   # Nightly, and only here. `address` is the one sanitizer in the matrix; `ci/sanitizer.sh` says
   # why the other three are not, and how to add them.
@@ -395,8 +401,10 @@ jobs:
             ${{ runner.os }}-publish-dry-run-
       - name: Install Rust
         run: rustup update stable --no-self-update && rustup default stable
-      - name: cargo publish --dry-run
-        run: cargo publish --dry-run
+      - name: cargo publish --dry-run --workspace
+        run: |
+          rm -rf "${CARGO_HOME:-$HOME/.cargo}"/registry/src/-* target/package
+          cargo publish --dry-run --workspace
 
   # Seconds, no toolchain. The self-test runs first and is not optional: a checker that cannot fail
   # is not a check, and a green from it means nothing until it has been seen to go red.

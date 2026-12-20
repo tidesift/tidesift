@@ -55,7 +55,7 @@ jobs:
             await github.rest.gists.update({
               gist_id: gistId,
               files: {
-                "template-rs": {
+                "tidesift": {
                   content: output
                 }
               }
