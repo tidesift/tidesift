@@ -421,7 +421,8 @@ struct FixedPrice(i128);
 
 struct PriceCodec;
 
-impl NonNullColumnAs for PriceCodec {}
+impl NonNullColumnAs<FixedPrice, dialect::Parquet> for PriceCodec {}
+impl NonNullColumnAs<FixedPrice, dialect::Sqlite> for PriceCodec {}
 
 const PRICE_SPEC: DecimalSpec = DecimalSpec::new(38, 18);
 
@@ -668,7 +669,7 @@ fn row_codec_selects_dialect_schema_and_adapters() {
 
   impl<D: Dialect> RowCodec<D> for QuoteRow
   where
-    PriceCodec: ColumnAs<FixedPrice, D>,
+    PriceCodec: NonNullColumnAs<FixedPrice, D>,
   {
     fn schema() -> RecordSchema {
       RecordSchema::new(

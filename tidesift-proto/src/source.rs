@@ -463,9 +463,43 @@ pub trait AsyncMarketSource {
   }
 }
 
+#[inline]
+const fn normalized_leaf_count(count: usize) -> usize {
+  if count == 0 { 1 } else { count }
+}
+
+#[inline]
+const fn branch_weights(left_leaves: usize, right_leaves: usize) -> (usize, usize) {
+  let lw = normalized_leaf_count(left_leaves);
+  let rw = normalized_leaf_count(right_leaves);
+  match lw.checked_add(rw) {
+    Some(total) => (lw, total),
+    None => {
+      let lw_half = if lw / 2 == 0 { 1 } else { lw / 2 };
+      let rw_half = if rw / 2 == 0 { 1 } else { rw / 2 };
+      (lw_half, lw_half + rw_half)
+    }
+  }
+}
+
+#[inline]
+const fn advance_turn(turn: usize, total: usize) -> usize {
+  match turn.checked_add(1) {
+    Some(next) if next < total => next,
+    _ => 0,
+  }
+}
+
 /// Synchronous polling interface unifying single-venue [`MarketSource`]s and nested
 /// [`CompositeSource`] trees.
 pub trait SourcePoll {
+  /// Number of single-venue leaf sources represented by this source or composite tree.
+  ///
+  /// [`CompositeSource`] weights round-robin turns by leaf count so chained `.join()` trees poll
+  /// every venue with `O(N)` bounded delay instead of giving older branches exponentially fewer
+  /// turns.
+  const LEAF_COUNT: usize = 1;
+
   /// Output item yielded by this source or composite tree.
   type Item;
   /// Error yielded by this source or composite tree.
@@ -494,6 +528,13 @@ impl<S: MarketSource> SourcePoll for S {
 #[cfg(feature = "async")]
 #[cfg_attr(docsrs, doc(cfg(feature = "async")))]
 pub trait AsyncSourcePoll {
+  /// Number of single-venue leaf sources represented by this source or composite tree.
+  ///
+  /// [`CompositeSource`] weights round-robin turns by leaf count so chained `.join()` trees poll
+  /// every venue with `O(N)` bounded delay instead of giving older branches exponentially fewer
+  /// turns.
+  const LEAF_COUNT: usize = 1;
+
   /// Output item yielded by this source or composite tree.
   type Item;
   /// Error yielded by this source or composite tree.
@@ -546,14 +587,17 @@ pub type AsyncCompositeError<L, R> =
 /// Zero-overhead generic combinator composing multiple venue sources while preserving each
 /// venue's independent [`Checkpoint`] and [`ContinuityEvent`].
 ///
-/// Polling alternates priority between `left` and `right` after each yielded item or error so a
-/// busy venue cannot starve its sibling. Compose more than two venues by nesting
-/// `CompositeSource<A, CompositeSource<B, C>>` or chaining [`Self::join`].
+/// Polling uses leaf-weighted round-robin scheduling so every venue in an arbitrarily nested or
+/// `.join()`-chained tree receives equal turns with `O(N)` bounded delay rather than starving
+/// deeper branches. Synchronous and asynchronous cursors track independent scheduling state, and
+/// async EOF is managed exclusively by async seek and explicit reset methods.
 #[derive(Debug, Clone)]
 pub struct CompositeSource<L, R> {
   left: L,
   right: R,
-  prefer_left: bool,
+  turn: usize,
+  #[cfg(feature = "async")]
+  async_turn: usize,
   #[cfg(feature = "async")]
   left_eof: bool,
   #[cfg(feature = "async")]
@@ -561,13 +605,15 @@ pub struct CompositeSource<L, R> {
 }
 
 impl<L, R> CompositeSource<L, R> {
-  /// Combines two sources into a fair round-robin composite source.
+  /// Combines two sources into a fair leaf-weighted round-robin composite source.
   #[inline]
   pub const fn new(left: L, right: R) -> Self {
     Self {
       left,
       right,
-      prefer_left: true,
+      turn: 0,
+      #[cfg(feature = "async")]
+      async_turn: 0,
       #[cfg(feature = "async")]
       left_eof: false,
       #[cfg(feature = "async")]
@@ -663,51 +709,43 @@ impl<L, R> CompositeSource<L, R> {
 }
 
 impl<L: SourcePoll, R: SourcePoll> SourcePoll for CompositeSource<L, R> {
+  const LEAF_COUNT: usize =
+    normalized_leaf_count(L::LEAF_COUNT).saturating_add(normalized_leaf_count(R::LEAF_COUNT));
+
   type Item = VenueBranch<L::Item, R::Item>;
   type Error = VenueBranch<L::Error, R::Error>;
 
   fn poll_next_item(&mut self) -> Result<Option<Self::Item>, Self::Error> {
-    if self.prefer_left {
+    let (left_weight, total) = branch_weights(L::LEAF_COUNT, R::LEAF_COUNT);
+    if self.turn < left_weight {
       match self.left.poll_next_item() {
         Ok(Some(item)) => {
-          self.prefer_left = false;
+          self.turn = advance_turn(self.turn, total);
           Ok(Some(VenueBranch::Left(item)))
         }
         Err(err) => {
-          self.prefer_left = false;
+          self.turn = advance_turn(self.turn, total);
           Err(VenueBranch::Left(err))
         }
         Ok(None) => match self.right.poll_next_item() {
-          Ok(Some(item)) => {
-            self.prefer_left = true;
-            Ok(Some(VenueBranch::Right(item)))
-          }
-          Err(err) => {
-            self.prefer_left = true;
-            Err(VenueBranch::Right(err))
-          }
+          Ok(Some(item)) => Ok(Some(VenueBranch::Right(item))),
+          Err(err) => Err(VenueBranch::Right(err)),
           Ok(None) => Ok(None),
         },
       }
     } else {
       match self.right.poll_next_item() {
         Ok(Some(item)) => {
-          self.prefer_left = true;
+          self.turn = advance_turn(self.turn, total);
           Ok(Some(VenueBranch::Right(item)))
         }
         Err(err) => {
-          self.prefer_left = true;
+          self.turn = advance_turn(self.turn, total);
           Err(VenueBranch::Right(err))
         }
         Ok(None) => match self.left.poll_next_item() {
-          Ok(Some(item)) => {
-            self.prefer_left = false;
-            Ok(Some(VenueBranch::Left(item)))
-          }
-          Err(err) => {
-            self.prefer_left = false;
-            Err(VenueBranch::Left(err))
-          }
+          Ok(Some(item)) => Ok(Some(VenueBranch::Left(item))),
+          Err(err) => Err(VenueBranch::Left(err)),
           Ok(None) => Ok(None),
         },
       }
@@ -716,7 +754,7 @@ impl<L: SourcePoll, R: SourcePoll> SourcePoll for CompositeSource<L, R> {
 }
 
 impl<L: SourcePoll, R: SourcePoll> CompositeSource<L, R> {
-  /// Polls the next tagged item from either branch using fair round-robin priority.
+  /// Polls the next tagged item from either branch using leaf-weighted round-robin priority.
   ///
   /// # Errors
   ///
@@ -727,7 +765,7 @@ impl<L: SourcePoll, R: SourcePoll> CompositeSource<L, R> {
   }
 }
 
-impl<L: MarketSource, R: MarketSource> CompositeSource<L, R> {
+impl<L: MarketSource, R> CompositeSource<L, R> {
   /// Configures the filter on the left venue source independently.
   ///
   /// # Errors
@@ -738,6 +776,22 @@ impl<L: MarketSource, R: MarketSource> CompositeSource<L, R> {
     self.left.set_filter(filter)
   }
 
+  /// Seeks the left synchronous [`MarketSource`] to its own independent checkpoint.
+  ///
+  /// Because synchronous and asynchronous cursors may be independent, this method does not alter
+  /// async EOF state; use `seek_left_async` or `reset_left_eof` when repositioning an async
+  /// cursor.
+  ///
+  /// # Errors
+  ///
+  /// Returns `L::Error` if seeking the left source fails.
+  #[inline]
+  pub fn seek_left(&mut self, checkpoint: Option<&L::Checkpoint>) -> Result<(), L::Error> {
+    self.left.seek(checkpoint)
+  }
+}
+
+impl<L, R: MarketSource> CompositeSource<L, R> {
   /// Configures the filter on the right venue source independently.
   ///
   /// # Errors
@@ -748,47 +802,27 @@ impl<L: MarketSource, R: MarketSource> CompositeSource<L, R> {
     self.right.set_filter(filter)
   }
 
-  /// Seeks the left venue source to its own independent checkpoint.
+  /// Seeks the right synchronous [`MarketSource`] to its own independent checkpoint.
   ///
-  /// When the `async` feature is enabled, a successful seek also clears any recorded left async
-  /// EOF state.
-  ///
-  /// # Errors
-  ///
-  /// Returns `L::Error` if seeking the left source fails.
-  #[inline]
-  pub fn seek_left(&mut self, checkpoint: Option<&L::Checkpoint>) -> Result<(), L::Error> {
-    self.left.seek(checkpoint)?;
-    #[cfg(feature = "async")]
-    {
-      self.left_eof = false;
-    }
-    Ok(())
-  }
-
-  /// Seeks the right venue source to its own independent checkpoint.
-  ///
-  /// When the `async` feature is enabled, a successful seek also clears any recorded right async
-  /// EOF state.
+  /// Because synchronous and asynchronous cursors may be independent, this method does not alter
+  /// async EOF state; use `seek_right_async` or `reset_right_eof` when repositioning an async
+  /// cursor.
   ///
   /// # Errors
   ///
   /// Returns `R::Error` if seeking the right source fails.
   #[inline]
   pub fn seek_right(&mut self, checkpoint: Option<&R::Checkpoint>) -> Result<(), R::Error> {
-    self.right.seek(checkpoint)?;
-    #[cfg(feature = "async")]
-    {
-      self.right_eof = false;
-    }
-    Ok(())
+    self.right.seek(checkpoint)
   }
+}
 
-  /// Seeks both venue sources using their independent checkpoints.
+impl<L: MarketSource, R: MarketSource> CompositeSource<L, R> {
+  /// Seeks both synchronous [`MarketSource`] branches using their independent checkpoints.
   ///
   /// Seeks `left` first and then `right`. If `right` fails after `left` succeeded, `left` retains
-  /// its updated position because venue streams are independent. When the `async` feature is
-  /// enabled, each branch's async EOF state is cleared once its own seek succeeds.
+  /// its updated position because venue streams are independent. This method does not alter async
+  /// EOF state.
   ///
   /// # Errors
   ///
@@ -800,15 +834,7 @@ impl<L: MarketSource, R: MarketSource> CompositeSource<L, R> {
     right: Option<&R::Checkpoint>,
   ) -> Result<(), VenueBranch<L::Error, R::Error>> {
     self.left.seek(left).map_err(VenueBranch::Left)?;
-    #[cfg(feature = "async")]
-    {
-      self.left_eof = false;
-    }
     self.right.seek(right).map_err(VenueBranch::Right)?;
-    #[cfg(feature = "async")]
-    {
-      self.right_eof = false;
-    }
     Ok(())
   }
 }
@@ -816,6 +842,9 @@ impl<L: MarketSource, R: MarketSource> CompositeSource<L, R> {
 #[cfg(feature = "async")]
 #[cfg_attr(docsrs, doc(cfg(feature = "async")))]
 impl<L: AsyncSourcePoll, R: AsyncSourcePoll> AsyncSourcePoll for CompositeSource<L, R> {
+  const LEAF_COUNT: usize =
+    normalized_leaf_count(L::LEAF_COUNT).saturating_add(normalized_leaf_count(R::LEAF_COUNT));
+
   type Item = VenueBranch<L::Item, R::Item>;
   type Error = VenueBranch<L::Error, R::Error>;
 
@@ -829,15 +858,16 @@ impl<L: AsyncSourcePoll, R: AsyncSourcePoll> AsyncSourcePoll for CompositeSource
       return Poll::Ready(Ok(None));
     }
 
-    if self.prefer_left {
+    let (left_weight, total) = branch_weights(L::LEAF_COUNT, R::LEAF_COUNT);
+    if self.async_turn < left_weight {
       if !self.left_eof {
         match self.left.poll_next_item_async(cx) {
           Poll::Ready(Ok(Some(item))) => {
-            self.prefer_left = false;
+            self.async_turn = advance_turn(self.async_turn, total);
             return Poll::Ready(Ok(Some(VenueBranch::Left(item))));
           }
           Poll::Ready(Err(err)) => {
-            self.prefer_left = false;
+            self.async_turn = advance_turn(self.async_turn, total);
             return Poll::Ready(Err(VenueBranch::Left(err)));
           }
           Poll::Ready(Ok(None)) => {
@@ -849,11 +879,9 @@ impl<L: AsyncSourcePoll, R: AsyncSourcePoll> AsyncSourcePoll for CompositeSource
       if !self.right_eof {
         match self.right.poll_next_item_async(cx) {
           Poll::Ready(Ok(Some(item))) => {
-            self.prefer_left = true;
             return Poll::Ready(Ok(Some(VenueBranch::Right(item))));
           }
           Poll::Ready(Err(err)) => {
-            self.prefer_left = true;
             return Poll::Ready(Err(VenueBranch::Right(err)));
           }
           Poll::Ready(Ok(None)) => {
@@ -866,11 +894,11 @@ impl<L: AsyncSourcePoll, R: AsyncSourcePoll> AsyncSourcePoll for CompositeSource
       if !self.right_eof {
         match self.right.poll_next_item_async(cx) {
           Poll::Ready(Ok(Some(item))) => {
-            self.prefer_left = true;
+            self.async_turn = advance_turn(self.async_turn, total);
             return Poll::Ready(Ok(Some(VenueBranch::Right(item))));
           }
           Poll::Ready(Err(err)) => {
-            self.prefer_left = true;
+            self.async_turn = advance_turn(self.async_turn, total);
             return Poll::Ready(Err(VenueBranch::Right(err)));
           }
           Poll::Ready(Ok(None)) => {
@@ -882,11 +910,9 @@ impl<L: AsyncSourcePoll, R: AsyncSourcePoll> AsyncSourcePoll for CompositeSource
       if !self.left_eof {
         match self.left.poll_next_item_async(cx) {
           Poll::Ready(Ok(Some(item))) => {
-            self.prefer_left = false;
             return Poll::Ready(Ok(Some(VenueBranch::Left(item))));
           }
           Poll::Ready(Err(err)) => {
-            self.prefer_left = false;
             return Poll::Ready(Err(VenueBranch::Left(err)));
           }
           Poll::Ready(Ok(None)) => {
@@ -908,7 +934,7 @@ impl<L: AsyncSourcePoll, R: AsyncSourcePoll> AsyncSourcePoll for CompositeSource
 #[cfg(feature = "async")]
 #[cfg_attr(docsrs, doc(cfg(feature = "async")))]
 impl<L: AsyncSourcePoll, R: AsyncSourcePoll> CompositeSource<L, R> {
-  /// Asynchronously awaits the next tagged item from either branch using fair round-robin
+  /// Asynchronously awaits the next tagged item from either branch using leaf-weighted round-robin
   /// priority, preserving pending child state across sibling items and persisting terminal EOF
   /// per branch until repositioned or explicitly reactivated.
   #[inline]
@@ -923,7 +949,7 @@ impl<L: AsyncSourcePoll, R: AsyncSourcePoll> CompositeSource<L, R> {
 
 #[cfg(feature = "async")]
 #[cfg_attr(docsrs, doc(cfg(feature = "async")))]
-impl<L: AsyncMarketSource, R: AsyncMarketSource> CompositeSource<L, R> {
+impl<L: AsyncMarketSource, R> CompositeSource<L, R> {
   /// Asynchronously configures the filter on the left venue source independently.
   ///
   /// # Errors
@@ -932,16 +958,6 @@ impl<L: AsyncMarketSource, R: AsyncMarketSource> CompositeSource<L, R> {
   #[inline]
   pub async fn set_left_filter_async(&mut self, filter: L::Filter) -> Result<(), L::Error> {
     self.left.set_filter(filter).await
-  }
-
-  /// Asynchronously configures the filter on the right venue source independently.
-  ///
-  /// # Errors
-  ///
-  /// Returns `R::Error` if configuring the right source fails.
-  #[inline]
-  pub async fn set_right_filter_async(&mut self, filter: R::Filter) -> Result<(), R::Error> {
-    self.right.set_filter(filter).await
   }
 
   /// Asynchronously seeks the left venue source to its own independent checkpoint, clearing any
@@ -959,6 +975,20 @@ impl<L: AsyncMarketSource, R: AsyncMarketSource> CompositeSource<L, R> {
     self.left_eof = false;
     Ok(())
   }
+}
+
+#[cfg(feature = "async")]
+#[cfg_attr(docsrs, doc(cfg(feature = "async")))]
+impl<L, R: AsyncMarketSource> CompositeSource<L, R> {
+  /// Asynchronously configures the filter on the right venue source independently.
+  ///
+  /// # Errors
+  ///
+  /// Returns `R::Error` if configuring the right source fails.
+  #[inline]
+  pub async fn set_right_filter_async(&mut self, filter: R::Filter) -> Result<(), R::Error> {
+    self.right.set_filter(filter).await
+  }
 
   /// Asynchronously seeks the right venue source to its own independent checkpoint, clearing any
   /// recorded right async EOF only if repositioning succeeds.
@@ -975,7 +1005,11 @@ impl<L: AsyncMarketSource, R: AsyncMarketSource> CompositeSource<L, R> {
     self.right_eof = false;
     Ok(())
   }
+}
 
+#[cfg(feature = "async")]
+#[cfg_attr(docsrs, doc(cfg(feature = "async")))]
+impl<L: AsyncMarketSource, R: AsyncMarketSource> CompositeSource<L, R> {
   /// Asynchronously seeks both venue sources using their independent checkpoints, clearing each
   /// branch's async EOF state upon successful repositioning.
   ///
@@ -1092,12 +1126,32 @@ mod serde_impls {
                 .write_str("one of `reason`, `from_timestamp`, `to_timestamp`, or `missed_count`")
             }
 
+            fn visit_u64<E: de::Error>(self, value: u64) -> Result<Self::Value, E> {
+              match value {
+                0 => Ok(Field::Reason),
+                1 => Ok(Field::FromTimestamp),
+                2 => Ok(Field::ToTimestamp),
+                3 => Ok(Field::MissedCount),
+                _ => Ok(Field::Ignore),
+              }
+            }
+
             fn visit_str<E: de::Error>(self, value: &str) -> Result<Self::Value, E> {
               match value {
                 "reason" => Ok(Field::Reason),
                 "from_timestamp" => Ok(Field::FromTimestamp),
                 "to_timestamp" => Ok(Field::ToTimestamp),
                 "missed_count" => Ok(Field::MissedCount),
+                _ => Ok(Field::Ignore),
+              }
+            }
+
+            fn visit_bytes<E: de::Error>(self, value: &[u8]) -> Result<Self::Value, E> {
+              match value {
+                b"reason" => Ok(Field::Reason),
+                b"from_timestamp" => Ok(Field::FromTimestamp),
+                b"to_timestamp" => Ok(Field::ToTimestamp),
+                b"missed_count" => Ok(Field::MissedCount),
                 _ => Ok(Field::Ignore),
               }
             }
@@ -1250,6 +1304,20 @@ mod serde_impls {
                 other => Err(E::unknown_variant(other, CONTINUITY_VARIANTS)),
               }
             }
+
+            fn visit_bytes<E: de::Error>(self, value: &[u8]) -> Result<Self::Value, E> {
+              match value {
+                b"EpochReset" => Ok(Variant::EpochReset),
+                b"Gap" => Ok(Variant::Gap),
+                b"SnapshotResync" => Ok(Variant::SnapshotResync),
+                b"Rollback" => Ok(Variant::Rollback),
+                other => {
+                  let text = core::str::from_utf8(other)
+                    .map_err(|_| E::invalid_value(de::Unexpected::Bytes(other), &self))?;
+                  Err(E::unknown_variant(text, CONTINUITY_VARIANTS))
+                }
+              }
+            }
           }
 
           deserializer.deserialize_identifier(VariantVisitor)
@@ -1345,6 +1413,18 @@ mod serde_impls {
                 other => Err(E2::unknown_variant(other, SOURCE_ITEM_VARIANTS)),
               }
             }
+
+            fn visit_bytes<E2: de::Error>(self, value: &[u8]) -> Result<Self::Value, E2> {
+              match value {
+                b"Event" => Ok(Variant::Event),
+                b"Continuity" => Ok(Variant::Continuity),
+                other => {
+                  let text = core::str::from_utf8(other)
+                    .map_err(|_| E2::invalid_value(de::Unexpected::Bytes(other), &self))?;
+                  Err(E2::unknown_variant(text, SOURCE_ITEM_VARIANTS))
+                }
+              }
+            }
           }
 
           deserializer.deserialize_identifier(VariantVisitor)
@@ -1426,6 +1506,18 @@ mod serde_impls {
                 "Left" => Ok(Variant::Left),
                 "Right" => Ok(Variant::Right),
                 other => Err(E::unknown_variant(other, VENUE_BRANCH_VARIANTS)),
+              }
+            }
+
+            fn visit_bytes<E: de::Error>(self, value: &[u8]) -> Result<Self::Value, E> {
+              match value {
+                b"Left" => Ok(Variant::Left),
+                b"Right" => Ok(Variant::Right),
+                other => {
+                  let text = core::str::from_utf8(other)
+                    .map_err(|_| E::invalid_value(de::Unexpected::Bytes(other), &self))?;
+                  Err(E::unknown_variant(text, VENUE_BRANCH_VARIANTS))
+                }
               }
             }
           }

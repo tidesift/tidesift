@@ -200,11 +200,81 @@ fn composite_source_supports_three_nested_venues() {
   )))]);
 
   let mut trio = CompositeSource::new(s1, s2).join(s3);
+  trio.set_right_filter("SOL-PERP").unwrap();
+  trio.seek_right(Some(&(1u16, 0u64))).unwrap();
+  assert_eq!(trio.right().filter, Some("SOL-PERP"));
+  assert_eq!(trio.right().last_seek, Some((1u16, 0u64)));
   let mut seen = 0usize;
   while let Some(_item) = trio.next_item().unwrap() {
     seen += 1;
   }
   assert_eq!(seen, 3);
+
+  let mut right_nested = CompositeSource::new(
+    MockSource::<u64, u8>::new([]),
+    CompositeSource::new(
+      MockSource::<u32, u8>::new([]),
+      MockSource::<u16, u8>::new([]),
+    ),
+  );
+  right_nested.set_left_filter("BTC-PERP").unwrap();
+  right_nested.seek_left(Some(&42u64)).unwrap();
+  assert_eq!(right_nested.left().filter, Some("BTC-PERP"));
+  assert_eq!(right_nested.left().last_seek, Some(42u64));
+}
+
+#[test]
+fn composite_source_chained_joins_give_linear_round_robin_fairness() {
+  let ts = Timestamp::UNIX_EPOCH;
+  let make_venue = |id: u8| {
+    MockSource::new(
+      [0u64, 1, 2]
+        .into_iter()
+        .map(move |seq| Ok(SourceItem::Event(EventEnvelope::new(Some(ts), ts, seq, id)))),
+    )
+  };
+
+  let mut chain = CompositeSource::new(make_venue(0), make_venue(1))
+    .join(make_venue(2))
+    .join(make_venue(3))
+    .join(make_venue(4))
+    .join(make_venue(5))
+    .join(make_venue(6))
+    .join(make_venue(7));
+
+  let mut order = std::vec::Vec::new();
+  while let Some(branch) = chain.next_item().unwrap() {
+    let id = match branch {
+      VenueBranch::Right(item) => *item.into_event().unwrap().payload(),
+      VenueBranch::Left(b) => match b {
+        VenueBranch::Right(item) => *item.into_event().unwrap().payload(),
+        VenueBranch::Left(b) => match b {
+          VenueBranch::Right(item) => *item.into_event().unwrap().payload(),
+          VenueBranch::Left(b) => match b {
+            VenueBranch::Right(item) => *item.into_event().unwrap().payload(),
+            VenueBranch::Left(b) => match b {
+              VenueBranch::Right(item) => *item.into_event().unwrap().payload(),
+              VenueBranch::Left(b) => match b {
+                VenueBranch::Right(item) => *item.into_event().unwrap().payload(),
+                VenueBranch::Left(VenueBranch::Left(item)) => *item.into_event().unwrap().payload(),
+                VenueBranch::Left(VenueBranch::Right(item)) => {
+                  *item.into_event().unwrap().payload()
+                }
+              },
+            },
+          },
+        },
+      },
+    };
+    order.push(id);
+  }
+
+  assert_eq!(
+    order,
+    std::vec![
+      0, 1, 2, 3, 4, 5, 6, 7, 0, 1, 2, 3, 4, 5, 6, 7, 0, 1, 2, 3, 4, 5, 6, 7
+    ]
+  );
 }
 
 #[cfg(feature = "async")]
@@ -474,6 +544,208 @@ mod async_tests {
     composite.reset_eof();
     assert!(!composite.is_left_eof());
     assert!(!composite.is_right_eof());
+  }
+
+  #[test]
+  fn async_composite_chained_joins_prevent_deep_branch_starvation() {
+    let ts = Timestamp::UNIX_EPOCH;
+    let slow_oldest = StrictAsyncSource::new(
+      2,
+      [Ok(SourceItem::Event(EventEnvelope::new(
+        Some(ts),
+        ts,
+        0u64,
+        0u8,
+      )))],
+    );
+    let make_busy = |id: u8| {
+      StrictAsyncSource::new(
+        0,
+        [0u64, 1, 2, 3]
+          .into_iter()
+          .map(move |seq| Ok(SourceItem::Event(EventEnvelope::new(Some(ts), ts, seq, id)))),
+      )
+    };
+
+    let mut chain = CompositeSource::new(slow_oldest, make_busy(1))
+      .join(make_busy(2))
+      .join(make_busy(3))
+      .join(make_busy(4))
+      .join(make_busy(5))
+      .join(make_busy(6))
+      .join(make_busy(7));
+
+    let mut seen_order = std::vec::Vec::new();
+    while let Some(branch) = drive(chain.next_item_async()).unwrap() {
+      let id = match branch {
+        VenueBranch::Right(item) => *item.into_event().unwrap().payload(),
+        VenueBranch::Left(b) => match b {
+          VenueBranch::Right(item) => *item.into_event().unwrap().payload(),
+          VenueBranch::Left(b) => match b {
+            VenueBranch::Right(item) => *item.into_event().unwrap().payload(),
+            VenueBranch::Left(b) => match b {
+              VenueBranch::Right(item) => *item.into_event().unwrap().payload(),
+              VenueBranch::Left(b) => match b {
+                VenueBranch::Right(item) => *item.into_event().unwrap().payload(),
+                VenueBranch::Left(b) => match b {
+                  VenueBranch::Right(item) => *item.into_event().unwrap().payload(),
+                  VenueBranch::Left(VenueBranch::Left(item)) => {
+                    *item.into_event().unwrap().payload()
+                  }
+                  VenueBranch::Left(VenueBranch::Right(item)) => {
+                    *item.into_event().unwrap().payload()
+                  }
+                },
+              },
+            },
+          },
+        },
+      };
+      seen_order.push(id);
+    }
+
+    // Oldest leaf (venue 0) needed 2 Pending polls and must still resolve within linear O(N) items.
+    let oldest_pos = seen_order.iter().position(|&id| id == 0).unwrap();
+    assert!(
+      oldest_pos <= 16,
+      "oldest branch resolved too late at index {oldest_pos}: {seen_order:?}"
+    );
+    assert_eq!(seen_order.len(), 1 + 7 * 4);
+  }
+
+  #[test]
+  fn async_composite_nested_unilateral_seek_and_filter() {
+    let ts = Timestamp::UNIX_EPOCH;
+    let mut left_chained = CompositeSource::new(
+      StrictAsyncSource::<u64, u8>::new(0, []),
+      StrictAsyncSource::<u64, u8>::new(0, []),
+    )
+    .join(StrictAsyncSource::<u32, u8>::new(0, []));
+
+    // Exhaust all branches so outer right_eof becomes true.
+    assert!(drive(left_chained.next_item_async()).unwrap().is_none());
+    assert!(left_chained.is_right_eof());
+
+    // Unilateral right filter and seek work directly on the nested composite and clear right_eof.
+    drive(left_chained.set_right_filter_async("SOL-PERP")).unwrap();
+    left_chained
+      .right_mut()
+      .items
+      .push_back(Ok(SourceItem::Event(EventEnvelope::new(
+        Some(ts),
+        ts,
+        77u32,
+        9u8,
+      ))));
+    drive(left_chained.seek_right_async(Some(&77u32))).unwrap();
+    assert!(!left_chained.is_right_eof());
+    assert_eq!(left_chained.right().last_seek, Some(77u32));
+
+    let item = drive(left_chained.next_item_async()).unwrap().unwrap();
+    assert_eq!(
+      *item.into_right().unwrap().into_event().unwrap().payload(),
+      9u8
+    );
+
+    let mut right_nested = CompositeSource::new(
+      StrictAsyncSource::<u64, u8>::new(0, []),
+      CompositeSource::new(
+        StrictAsyncSource::<u32, u8>::new(0, []),
+        StrictAsyncSource::<u16, u8>::new(0, []),
+      ),
+    );
+    assert!(drive(right_nested.next_item_async()).unwrap().is_none());
+    assert!(right_nested.is_left_eof());
+    drive(right_nested.set_left_filter_async("BTC-PERP")).unwrap();
+    drive(right_nested.seek_left_async(Some(&5u64))).unwrap();
+    assert!(!right_nested.is_left_eof());
+    assert_eq!(right_nested.left().last_seek, Some(5u64));
+  }
+
+  #[test]
+  fn sync_seek_does_not_rearm_exhausted_async_cursor() {
+    struct DualCursorSource {
+      sync_seek: Option<u32>,
+      async_eof: bool,
+      async_polls: usize,
+    }
+
+    impl MarketSource for DualCursorSource {
+      type Checkpoint = u32;
+      type Event = u8;
+      type Filter = ();
+      type Error = &'static str;
+
+      fn set_filter(&mut self, (): ()) -> Result<(), Self::Error> {
+        Ok(())
+      }
+
+      fn seek(&mut self, checkpoint: Option<&u32>) -> Result<(), Self::Error> {
+        self.sync_seek = checkpoint.copied();
+        Ok(())
+      }
+
+      fn next_item(&mut self) -> NextItem<u32, u8, Self::Error> {
+        Ok(None)
+      }
+    }
+
+    impl AsyncMarketSource for DualCursorSource {
+      type Checkpoint = u64;
+      type Event = u8;
+      type Filter = ();
+      type Error = &'static str;
+
+      fn set_filter(&mut self, (): ()) -> impl Future<Output = Result<(), Self::Error>> {
+        core::future::ready(Ok(()))
+      }
+
+      fn seek(&mut self, _: Option<&u64>) -> impl Future<Output = Result<(), Self::Error>> {
+        self.async_eof = false;
+        core::future::ready(Ok(()))
+      }
+
+      fn poll_next_item(&mut self, _cx: &mut Context<'_>) -> Poll<NextItem<u64, u8, Self::Error>> {
+        assert!(
+          !self.async_eof,
+          "exhausted async cursor must not be re-polled after sync seek"
+        );
+        self.async_polls += 1;
+        self.async_eof = true;
+        Poll::Ready(Ok(None))
+      }
+    }
+
+    let left = DualCursorSource {
+      sync_seek: None,
+      async_eof: false,
+      async_polls: 0,
+    };
+    let right = DualCursorSource {
+      sync_seek: None,
+      async_eof: false,
+      async_polls: 0,
+    };
+    let mut composite = CompositeSource::new(left, right);
+
+    assert!(drive(composite.next_item_async()).unwrap().is_none());
+    assert!(composite.is_left_eof());
+    assert!(composite.is_right_eof());
+    assert_eq!(composite.left().async_polls, 1);
+    assert_eq!(composite.right().async_polls, 1);
+
+    // Synchronous seeks update only the MarketSource cursor and must preserve async EOF.
+    composite.seek_left(Some(&10u32)).unwrap();
+    composite.seek_right(Some(&20u32)).unwrap();
+    composite.seek_both(Some(&11u32), Some(&21u32)).unwrap();
+    assert_eq!(composite.left().sync_seek, Some(11u32));
+    assert_eq!(composite.right().sync_seek, Some(21u32));
+    assert!(composite.is_left_eof());
+    assert!(composite.is_right_eof());
+
+    assert!(drive(composite.next_item_async()).unwrap().is_none());
+    assert_eq!(composite.left().async_polls, 1);
+    assert_eq!(composite.right().async_polls, 1);
   }
 }
 

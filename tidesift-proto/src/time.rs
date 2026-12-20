@@ -184,12 +184,32 @@ mod serde_impls {
                 .write_str("one of `exchange_timestamp`, `received_at`, `checkpoint`, or `payload`")
             }
 
+            fn visit_u64<E: de::Error>(self, value: u64) -> Result<Self::Value, E> {
+              match value {
+                0 => Ok(Field::ExchangeTimestamp),
+                1 => Ok(Field::ReceivedAt),
+                2 => Ok(Field::Checkpoint),
+                3 => Ok(Field::Payload),
+                _ => Ok(Field::Ignore),
+              }
+            }
+
             fn visit_str<E: de::Error>(self, value: &str) -> Result<Self::Value, E> {
               match value {
                 "exchange_timestamp" => Ok(Field::ExchangeTimestamp),
                 "received_at" => Ok(Field::ReceivedAt),
                 "checkpoint" => Ok(Field::Checkpoint),
                 "payload" => Ok(Field::Payload),
+                _ => Ok(Field::Ignore),
+              }
+            }
+
+            fn visit_bytes<E: de::Error>(self, value: &[u8]) -> Result<Self::Value, E> {
+              match value {
+                b"exchange_timestamp" => Ok(Field::ExchangeTimestamp),
+                b"received_at" => Ok(Field::ReceivedAt),
+                b"checkpoint" => Ok(Field::Checkpoint),
+                b"payload" => Ok(Field::Payload),
                 _ => Ok(Field::Ignore),
               }
             }

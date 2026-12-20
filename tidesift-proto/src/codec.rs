@@ -696,13 +696,17 @@ pub trait ColumnAs<T, D: dialect::Dialect> {
     R: ColumnReader<Dialect = D>;
 }
 
-/// Marker trait for [`ColumnAs`] adapters that encode strictly non-null payloads.
+/// Marker trait certifying that `Self` implements [`ColumnAs<T, D>`](ColumnAs) for a strictly
+/// non-null payload of type `T` under dialect `D`.
 ///
-/// Only adapters implementing `NonNullColumnAs` may be lifted into `Option<A>` to encode and
+/// Parameterizing on `(T, D)` binds the non-null guarantee to one exact [`ColumnAs`]
+/// implementation, so a downstream dialect implementing `ColumnAs<Option<T>, MyDialect>` for
+/// [`Same`] cannot accidentally unlock `ColumnAs<Option<Option<T>>, MyDialect>` for `Option<Same>`.
+///
+/// Only adapters implementing `NonNullColumnAs<T, D>` may be lifted into `Option<A>` to encode and
 /// decode `Option<T>`. Because `Option<A>` intentionally does **not** implement
-/// `NonNullColumnAs`, nested nullable adapters such as `Option<Option<Same>>` fail to compile
-/// instead of silently collapsing `None` and `Some(None)` into one `NULL` or probing
-/// [`ColumnReader::read_is_null`] twice:
+/// `NonNullColumnAs`, nested nullable adapters fail to compile instead of silently collapsing
+/// `None` and `Some(None)` into one `NULL` or probing [`ColumnReader::read_is_null`] twice:
 ///
 /// ```compile_fail,E0277
 /// use tidesift_proto::{ColumnAs, ColumnType, Same, dialect};
@@ -711,9 +715,46 @@ pub trait ColumnAs<T, D: dialect::Dialect> {
 ///   <Option<Option<Same>> as ColumnAs<Option<Option<u64>>, dialect::Memory>>::COLUMN_TYPE;
 /// ```
 ///
+/// A custom dialect implementing `ColumnAs<Option<u64>, MyDialect>` for [`Same`] likewise cannot
+/// lift into `Option<Same>` for `Option<Option<u64>>`:
+///
+/// ```compile_fail,E0277
+/// use tidesift_proto::{
+///   ColumnAs, ColumnName, ColumnReader, ColumnType, ColumnWriter, Same, dialect,
+/// };
+///
+/// #[derive(Clone, Copy)]
+/// struct CustomDialect;
+///
+/// impl dialect::Dialect for CustomDialect {
+///   const NAME: &'static str = "custom";
+/// }
+///
+/// impl ColumnAs<Option<u64>, CustomDialect> for Same {
+///   const COLUMN_TYPE: ColumnType = ColumnType::U64;
+///
+///   fn write_column<W>(value: &Option<u64>, name: &ColumnName, writer: &mut W) -> Result<(), W::Error>
+///   where
+///     W: ColumnWriter<Dialect = CustomDialect>,
+///   {
+///     <Option<Same> as ColumnAs<Option<u64>, CustomDialect>>::write_column(value, name, writer)
+///   }
+///
+///   fn read_column<R>(name: &ColumnName, reader: &mut R) -> Result<Option<u64>, R::Error>
+///   where
+///     R: ColumnReader<Dialect = CustomDialect>,
+///   {
+///     <Option<Same> as ColumnAs<Option<u64>, CustomDialect>>::read_column(name, reader)
+///   }
+/// }
+///
+/// const _: ColumnType =
+///   <Option<Same> as ColumnAs<Option<Option<u64>>, CustomDialect>>::COLUMN_TYPE;
+/// ```
+///
 /// Implementations must never call [`ColumnWriter::write_null`] or
 /// [`ColumnReader::read_is_null`].
-pub trait NonNullColumnAs {}
+pub trait NonNullColumnAs<T, D: dialect::Dialect>: ColumnAs<T, D> {}
 
 /// Dialect-specific schema, encoding, and decoding contract for a row type.
 ///
@@ -756,8 +797,6 @@ pub trait RowCodec<D: dialect::Dialect>: Sized {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct Same;
 
-impl NonNullColumnAs for Same {}
-
 macro_rules! impl_same_scalar {
   ($ty:ty, $col_ty:expr, $write_fn:ident, $read_fn:ident) => {
     impl<D: dialect::Dialect> ColumnAs<$ty, D> for Same {
@@ -779,6 +818,8 @@ macro_rules! impl_same_scalar {
         reader.$read_fn(name)
       }
     }
+
+    impl<D: dialect::Dialect> NonNullColumnAs<$ty, D> for Same {}
   };
 }
 
@@ -833,6 +874,8 @@ impl<const N: usize, D: dialect::Dialect> ColumnAs<[u8; N], D> for Same {
   }
 }
 
+impl<const N: usize, D: dialect::Dialect> NonNullColumnAs<[u8; N], D> for Same {}
+
 #[cfg(any(feature = "std", feature = "alloc"))]
 #[cfg_attr(docsrs, doc(cfg(any(feature = "std", feature = "alloc"))))]
 impl<D: dialect::Dialect> ColumnAs<std::string::String, D> for Same {
@@ -861,6 +904,10 @@ impl<D: dialect::Dialect> ColumnAs<std::string::String, D> for Same {
 
 #[cfg(any(feature = "std", feature = "alloc"))]
 #[cfg_attr(docsrs, doc(cfg(any(feature = "std", feature = "alloc"))))]
+impl<D: dialect::Dialect> NonNullColumnAs<std::string::String, D> for Same {}
+
+#[cfg(any(feature = "std", feature = "alloc"))]
+#[cfg_attr(docsrs, doc(cfg(any(feature = "std", feature = "alloc"))))]
 impl<D: dialect::Dialect> ColumnAs<std::vec::Vec<u8>, D> for Same {
   const COLUMN_TYPE: ColumnType = ColumnType::Bytes;
 
@@ -885,9 +932,13 @@ impl<D: dialect::Dialect> ColumnAs<std::vec::Vec<u8>, D> for Same {
   }
 }
 
+#[cfg(any(feature = "std", feature = "alloc"))]
+#[cfg_attr(docsrs, doc(cfg(any(feature = "std", feature = "alloc"))))]
+impl<D: dialect::Dialect> NonNullColumnAs<std::vec::Vec<u8>, D> for Same {}
+
 impl<A, T, D> ColumnAs<Option<T>, D> for Option<A>
 where
-  A: NonNullColumnAs + ColumnAs<T, D>,
+  A: NonNullColumnAs<T, D>,
   D: dialect::Dialect,
 {
   const COLUMN_TYPE: ColumnType = A::COLUMN_TYPE;
@@ -960,10 +1011,26 @@ mod serde_impls {
               formatter.write_str("`precision` or `scale`")
             }
 
+            fn visit_u64<E: de::Error>(self, value: u64) -> Result<Self::Value, E> {
+              match value {
+                0 => Ok(Field::Precision),
+                1 => Ok(Field::Scale),
+                _ => Ok(Field::Ignore),
+              }
+            }
+
             fn visit_str<E: de::Error>(self, value: &str) -> Result<Self::Value, E> {
               match value {
                 "precision" => Ok(Field::Precision),
                 "scale" => Ok(Field::Scale),
+                _ => Ok(Field::Ignore),
+              }
+            }
+
+            fn visit_bytes<E: de::Error>(self, value: &[u8]) -> Result<Self::Value, E> {
+              match value {
+                b"precision" => Ok(Field::Precision),
+                b"scale" => Ok(Field::Scale),
                 _ => Ok(Field::Ignore),
               }
             }
@@ -1174,6 +1241,36 @@ mod serde_impls {
                 other => Err(E::unknown_variant(other, COLUMN_TYPE_VARIANTS)),
               }
             }
+
+            fn visit_bytes<E: de::Error>(self, value: &[u8]) -> Result<Self::Value, E> {
+              match value {
+                b"Bool" => Ok(Variant::Bool),
+                b"I8" => Ok(Variant::I8),
+                b"I16" => Ok(Variant::I16),
+                b"I32" => Ok(Variant::I32),
+                b"I64" => Ok(Variant::I64),
+                b"I128" => Ok(Variant::I128),
+                b"U8" => Ok(Variant::U8),
+                b"U16" => Ok(Variant::U16),
+                b"U32" => Ok(Variant::U32),
+                b"U64" => Ok(Variant::U64),
+                b"U128" => Ok(Variant::U128),
+                b"F32" => Ok(Variant::F32),
+                b"F64" => Ok(Variant::F64),
+                b"Utf8" => Ok(Variant::Utf8),
+                b"Bytes" => Ok(Variant::Bytes),
+                b"FixedBytes" => Ok(Variant::FixedBytes),
+                b"Timestamp" => Ok(Variant::Timestamp),
+                b"Date" => Ok(Variant::Date),
+                b"DateTime" => Ok(Variant::DateTime),
+                b"Decimal" => Ok(Variant::Decimal),
+                other => {
+                  let text = core::str::from_utf8(other)
+                    .map_err(|_| E::invalid_value(de::Unexpected::Bytes(other), &self))?;
+                  Err(E::unknown_variant(text, COLUMN_TYPE_VARIANTS))
+                }
+              }
+            }
           }
 
           deserializer.deserialize_identifier(VariantVisitor)
@@ -1318,11 +1415,29 @@ mod serde_impls {
               formatter.write_str("`name`, `column_type`, or `nullable`")
             }
 
+            fn visit_u64<E: de::Error>(self, value: u64) -> Result<Self::Value, E> {
+              match value {
+                0 => Ok(Field::Name),
+                1 => Ok(Field::ColumnType),
+                2 => Ok(Field::Nullable),
+                _ => Ok(Field::Ignore),
+              }
+            }
+
             fn visit_str<E: de::Error>(self, value: &str) -> Result<Self::Value, E> {
               match value {
                 "name" => Ok(Field::Name),
                 "column_type" => Ok(Field::ColumnType),
                 "nullable" => Ok(Field::Nullable),
+                _ => Ok(Field::Ignore),
+              }
+            }
+
+            fn visit_bytes<E: de::Error>(self, value: &[u8]) -> Result<Self::Value, E> {
+              match value {
+                b"name" => Ok(Field::Name),
+                b"column_type" => Ok(Field::ColumnType),
+                b"nullable" => Ok(Field::Nullable),
                 _ => Ok(Field::Ignore),
               }
             }
@@ -1434,10 +1549,26 @@ mod serde_impls {
               formatter.write_str("`table` or `columns`")
             }
 
+            fn visit_u64<E: de::Error>(self, value: u64) -> Result<Self::Value, E> {
+              match value {
+                0 => Ok(Field::Table),
+                1 => Ok(Field::Columns),
+                _ => Ok(Field::Ignore),
+              }
+            }
+
             fn visit_str<E: de::Error>(self, value: &str) -> Result<Self::Value, E> {
               match value {
                 "table" => Ok(Field::Table),
                 "columns" => Ok(Field::Columns),
+                _ => Ok(Field::Ignore),
+              }
+            }
+
+            fn visit_bytes<E: de::Error>(self, value: &[u8]) -> Result<Self::Value, E> {
+              match value {
+                b"table" => Ok(Field::Table),
+                b"columns" => Ok(Field::Columns),
                 _ => Ok(Field::Ignore),
               }
             }

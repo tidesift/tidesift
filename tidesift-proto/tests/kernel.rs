@@ -27,7 +27,8 @@ struct FixedPrice(i128);
 
 struct PriceCodec;
 
-impl NonNullColumnAs for PriceCodec {}
+impl NonNullColumnAs<FixedPrice, dialect::Parquet> for PriceCodec {}
+impl NonNullColumnAs<FixedPrice, dialect::Sqlite> for PriceCodec {}
 
 impl ColumnAs<FixedPrice, dialect::Parquet> for PriceCodec {
   const COLUMN_TYPE: ColumnType = ColumnType::Decimal(PRICE_SPEC);
@@ -697,6 +698,202 @@ fn serde_core_types_roundtrip_without_requiring_alloc_feature() {
   let json_rb = serde_json::to_string(&rollback).unwrap();
   let decoded_rb: ContinuityEvent<u64> = from_json(&json_rb).unwrap();
   assert_eq!(decoded_rb, rollback);
+}
+
+#[cfg(feature = "serde")]
+#[test]
+fn serde_packed_numeric_and_byte_field_identifiers_roundtrip() {
+  use serde::de::{self, Deserialize, Deserializer, MapAccess, Visitor};
+
+  enum PackedKey {
+    Index(u64),
+    Bytes(&'static [u8]),
+  }
+
+  struct KeyDeserializer(PackedKey);
+
+  impl<'de> Deserializer<'de> for KeyDeserializer {
+    type Error = serde_json::Error;
+
+    fn deserialize_any<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, Self::Error> {
+      match self.0 {
+        PackedKey::Index(i) => visitor.visit_u64(i),
+        PackedKey::Bytes(b) => visitor.visit_bytes(b),
+      }
+    }
+
+    serde::forward_to_deserialize_any! {
+      bool i8 i16 i32 i64 i128 u8 u16 u32 u64 u128 f32 f64 char str string
+      bytes byte_buf option unit unit_struct newtype_struct seq tuple
+      tuple_struct map struct enum identifier ignored_any
+    }
+  }
+
+  struct PackedMap {
+    iter: std::vec::IntoIter<(PackedKey, serde_json::Value)>,
+    pending: Option<serde_json::Value>,
+  }
+
+  impl<'de> MapAccess<'de> for PackedMap {
+    type Error = serde_json::Error;
+
+    fn next_key_seed<K: de::DeserializeSeed<'de>>(
+      &mut self,
+      seed: K,
+    ) -> Result<Option<K::Value>, Self::Error> {
+      match self.iter.next() {
+        Some((key, value)) => {
+          self.pending = Some(value);
+          seed.deserialize(KeyDeserializer(key)).map(Some)
+        }
+        None => Ok(None),
+      }
+    }
+
+    fn next_value_seed<V: de::DeserializeSeed<'de>>(
+      &mut self,
+      seed: V,
+    ) -> Result<V::Value, Self::Error> {
+      let value = self.pending.take().expect("next_value called without key");
+      seed.deserialize(value)
+    }
+  }
+
+  struct PackedStruct(Vec<(PackedKey, serde_json::Value)>);
+
+  impl<'de> Deserializer<'de> for PackedStruct {
+    type Error = serde_json::Error;
+
+    fn deserialize_any<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, Self::Error> {
+      visitor.visit_map(PackedMap {
+        iter: self.0.into_iter(),
+        pending: None,
+      })
+    }
+
+    serde::forward_to_deserialize_any! {
+      bool i8 i16 i32 i64 i128 u8 u16 u32 u64 u128 f32 f64 char str string
+      bytes byte_buf option unit unit_struct newtype_struct seq tuple
+      tuple_struct map struct enum identifier ignored_any
+    }
+  }
+
+  // DecimalSpec via numeric indices (including unknown index 99) and byte identifiers.
+  let dec = DecimalSpec::deserialize(PackedStruct(vec![
+    (PackedKey::Index(0), serde_json::to_value(38u8).unwrap()),
+    (PackedKey::Index(1), serde_json::to_value(18i8).unwrap()),
+    (
+      PackedKey::Index(99),
+      serde_json::to_value("ignored").unwrap(),
+    ),
+  ]))
+  .unwrap();
+  assert_eq!(dec, DecimalSpec::new(38, 18));
+
+  let dec_bytes = DecimalSpec::deserialize(PackedStruct(vec![
+    (
+      PackedKey::Bytes(b"precision"),
+      serde_json::to_value(12u8).unwrap(),
+    ),
+    (
+      PackedKey::Bytes(b"scale"),
+      serde_json::to_value(-2i8).unwrap(),
+    ),
+  ]))
+  .unwrap();
+  assert_eq!(dec_bytes, DecimalSpec::new(12, -2));
+
+  // Duplicate numeric field index is rejected.
+  assert!(
+    DecimalSpec::deserialize(PackedStruct(vec![
+      (PackedKey::Index(0), serde_json::to_value(10u8).unwrap()),
+      (PackedKey::Index(0), serde_json::to_value(10u8).unwrap()),
+      (PackedKey::Index(1), serde_json::to_value(2i8).unwrap()),
+    ]))
+    .is_err()
+  );
+
+  // GapInfo via numeric indices.
+  let ts1 = Timestamp::from_second(1_700_000_000).unwrap();
+  let ts2 = Timestamp::from_second(1_700_000_010).unwrap();
+  let gap = GapInfo::deserialize(PackedStruct(vec![
+    (
+      PackedKey::Index(0),
+      serde_json::to_value(GapReason::Reconnect).unwrap(),
+    ),
+    (
+      PackedKey::Index(1),
+      serde_json::to_value(Some(ts1)).unwrap(),
+    ),
+    (
+      PackedKey::Index(2),
+      serde_json::to_value(Some(ts2)).unwrap(),
+    ),
+    (
+      PackedKey::Index(3),
+      serde_json::to_value(Some(5u64)).unwrap(),
+    ),
+    (PackedKey::Index(42), serde_json::to_value(true).unwrap()),
+  ]))
+  .unwrap();
+  assert_eq!(
+    gap,
+    GapInfo::new(GapReason::Reconnect)
+      .with_from_timestamp(ts1)
+      .with_to_timestamp(ts2)
+      .with_missed_count(5)
+  );
+
+  // EventEnvelope via numeric indices and byte keys.
+  let env = EventEnvelope::<u64, i32>::deserialize(PackedStruct(vec![
+    (
+      PackedKey::Index(0),
+      serde_json::to_value(Some(ts1)).unwrap(),
+    ),
+    (PackedKey::Index(1), serde_json::to_value(ts2).unwrap()),
+    (PackedKey::Index(2), serde_json::to_value(77u64).unwrap()),
+    (PackedKey::Index(3), serde_json::to_value(-9i32).unwrap()),
+    (
+      PackedKey::Bytes(b"extra"),
+      serde_json::to_value(0u8).unwrap(),
+    ),
+  ]))
+  .unwrap();
+  assert_eq!(env, EventEnvelope::new(Some(ts1), ts2, 77u64, -9i32));
+
+  // ColumnDef and RecordSchema via numeric indices when heap allocation is enabled.
+  #[cfg(any(feature = "std", feature = "alloc"))]
+  {
+    let col_def = ColumnDef::deserialize(PackedStruct(vec![
+      (PackedKey::Index(0), serde_json::to_value("price").unwrap()),
+      (
+        PackedKey::Index(1),
+        serde_json::to_value(ColumnType::Decimal(PRICE_SPEC)).unwrap(),
+      ),
+      (PackedKey::Index(2), serde_json::to_value(true).unwrap()),
+      (PackedKey::Index(9), serde_json::to_value(123).unwrap()),
+    ]))
+    .unwrap();
+    assert_eq!(
+      col_def,
+      ColumnDef::new(ColumnName::new("price"), ColumnType::Decimal(PRICE_SPEC)).with_nullable(true)
+    );
+
+    let schema = RecordSchema::deserialize(PackedStruct(vec![
+      (PackedKey::Index(0), serde_json::to_value("trades").unwrap()),
+      (
+        PackedKey::Index(1),
+        serde_json::to_value(vec![col_def.clone()]).unwrap(),
+      ),
+      (
+        PackedKey::Bytes(b"ignored"),
+        serde_json::to_value(false).unwrap(),
+      ),
+    ]))
+    .unwrap();
+    assert_eq!(schema.table(), "trades");
+    assert_eq!(schema.columns(), &[col_def]);
+  }
 }
 
 #[cfg(feature = "async")]
