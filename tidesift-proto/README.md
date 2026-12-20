@@ -27,7 +27,7 @@ valid builds.
 - `name`: Const-validated durable identifiers (`TableName`, `ColumnName`, `FieldName`, `PipelineName`).
 - `id`: `Identifiable` backed by `cower`, plus zero-allocation `ClonePolicy` for sized `Clone` IDs.
 - `time`: `jiff` re-exports and the dual-axis `EventEnvelope` separating exchange time from local receive time.
-- `source`: `Checkpoint`, `GapInfo`, `ContinuityEvent`, `SourceItem`, `MarketSource`, optional `AsyncMarketSource`, and zero-overhead `CompositeSource`.
+- `source`: `Checkpoint`, `GapInfo`, `ContinuityEvent`, `SourceItem`, `MarketSource`, optional `AsyncMarketSource`, the flat zero-allocation `ArraySource`, and the zero-overhead `CompositeSource` (with the balanced `composite_source!` builder).
 - `codec`: `ColumnWriter`, `ColumnReader`, `ColumnDef`, `RecordSchema`, `RowCodec`, zero-dependency `dialect` markers, `ColumnAs`, and `NonNullColumnAs`.
 - `record`: OLTP `Record: Identifiable + Sized` and optional `Timestamped`.
 - `columnar`: OLAP `Columnar: Sized` (without requiring `Identifiable`), `ColumnBatch`, and `ColumnBatchCodec`.

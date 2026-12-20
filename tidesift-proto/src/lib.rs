@@ -33,11 +33,15 @@ pub use columnar::{ColumnBatch, ColumnBatchCodec, Columnar};
 pub use id::{ClonePolicy, CloneStorage, IdCow, Identifiable};
 pub use name::{ColumnName, FieldName, InvalidByte, InvalidNameError, PipelineName, TableName};
 pub use record::{Record, Timestamped};
+pub use source::{
+  ArrayError, ArrayItem, ArraySource, Checkpoint, CompositeError, CompositeItem, CompositeSource,
+  ContinuityEvent, GapInfo, GapReason, Indexed, MarketSource, NextItem, SourceItem, SourcePoll,
+  VenueBranch,
+};
 #[cfg(feature = "async")]
 #[cfg_attr(docsrs, doc(cfg(feature = "async")))]
-pub use source::{AsyncCompositeError, AsyncCompositeItem, AsyncMarketSource, AsyncSourcePoll};
 pub use source::{
-  Checkpoint, CompositeError, CompositeItem, CompositeSource, ContinuityEvent, GapInfo, GapReason,
-  LeafPoll, MarketSource, NextItem, SourceItem, SourcePoll, VenueBranch,
+  AsyncArrayError, AsyncArrayItem, AsyncCompositeError, AsyncCompositeItem, AsyncMarketSource,
+  AsyncSourcePoll,
 };
 pub use time::{EventEnvelope, SignedDuration, Span, Timestamp};

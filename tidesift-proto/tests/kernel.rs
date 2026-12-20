@@ -7,11 +7,11 @@ use core::marker::PhantomData;
 use std::collections::VecDeque;
 
 use tidesift_proto::{
-  Checkpoint, ClonePolicy, ColumnAs, ColumnBatch, ColumnBatchCodec, ColumnDef, ColumnName,
-  ColumnReader, ColumnType, ColumnWriter, Columnar, CompositeSource, ContinuityEvent, DecimalSpec,
-  EventEnvelope, FieldName, GapInfo, GapReason, IdCow, Identifiable, MarketSource, NextItem,
-  NonNullColumnAs, PipelineName, Record, RecordSchema, RowCodec, Same, SourceItem, TableName,
-  Timestamp, Timestamped, VenueBranch, cower, dialect, time::civil,
+  ArraySource, Checkpoint, ClonePolicy, ColumnAs, ColumnBatch, ColumnBatchCodec, ColumnDef,
+  ColumnName, ColumnReader, ColumnType, ColumnWriter, Columnar, CompositeSource, ContinuityEvent,
+  DecimalSpec, EventEnvelope, FieldName, GapInfo, GapReason, IdCow, Identifiable, MarketSource,
+  NextItem, NonNullColumnAs, PipelineName, Record, RecordSchema, RowCodec, Same, SourceItem,
+  TableName, Timestamp, Timestamped, VenueBranch, cower, dialect, time::civil,
 };
 
 const TRADE_TABLE: TableName = TableName::new("trades");
@@ -611,6 +611,104 @@ fn const_durable_names_and_composite_source_end_to_end() {
     Some(VenueBranch::Right(SourceItem::Event(_)))
   ));
   assert!(composite.next_item().unwrap().is_none());
+}
+
+/// Venue emitting `remaining` events whose payload is the venue `id`.
+struct IdSource {
+  id: u8,
+  remaining: u64,
+}
+
+impl MarketSource for IdSource {
+  type Checkpoint = u64;
+  type Event = u8;
+  type Filter = ();
+  type Error = core::convert::Infallible;
+
+  fn set_filter(&mut self, (): ()) -> Result<(), Self::Error> {
+    Ok(())
+  }
+
+  fn seek(&mut self, _: Option<&u64>) -> Result<(), Self::Error> {
+    Ok(())
+  }
+
+  fn next_item(&mut self) -> NextItem<u64, u8, Self::Error> {
+    if self.remaining == 0 {
+      return Ok(None);
+    }
+    self.remaining -= 1;
+    Ok(Some(SourceItem::Event(EventEnvelope::new(
+      None,
+      Timestamp::UNIX_EPOCH,
+      self.remaining,
+      self.id,
+    ))))
+  }
+}
+
+fn id_source(id: u8, remaining: u64) -> IdSource {
+  IdSource { id, remaining }
+}
+
+fn payload(item: SourceItem<u64, u8>) -> u8 {
+  *item.into_event().unwrap().payload()
+}
+
+#[test]
+fn composite_source_macro_builds_balanced_trees_in_leaf_order() {
+  type Pair = CompositeSource<IdSource, IdSource>;
+
+  let single: IdSource = tidesift_proto::composite_source!(id_source(9, 1));
+  assert_eq!(single.id, 9);
+
+  let mut pair: Pair = tidesift_proto::composite_source!(id_source(0, 1), id_source(1, 1),);
+  assert_eq!(
+    payload(pair.next_item().unwrap().unwrap().into_left().unwrap()),
+    0
+  );
+  assert_eq!(
+    payload(pair.next_item().unwrap().unwrap().into_right().unwrap()),
+    1
+  );
+
+  // Five venues pair into depth 3 = ceil(log2(5)), keeping argument order as leaf order.
+  let mut tree: CompositeSource<CompositeSource<Pair, Pair>, IdSource> = tidesift_proto::composite_source!(
+    id_source(0, 2),
+    id_source(1, 2),
+    id_source(2, 2),
+    id_source(3, 2),
+    id_source(4, 2),
+  );
+  let mut order = Vec::new();
+  while let Some(branch) = tree.next_item().unwrap() {
+    let id = match branch {
+      VenueBranch::Left(VenueBranch::Left(VenueBranch::Left(item) | VenueBranch::Right(item))) => {
+        payload(item)
+      }
+      VenueBranch::Left(VenueBranch::Right(VenueBranch::Left(item) | VenueBranch::Right(item))) => {
+        payload(item)
+      }
+      VenueBranch::Right(item) => payload(item),
+    };
+    order.push(id);
+  }
+  assert_eq!(order, vec![0, 1, 2, 3, 4, 0, 1, 2, 3, 4]);
+
+  // Array slots join the tree-wide round-robin as individual leaves.
+  let mut mixed: CompositeSource<ArraySource<IdSource, 2>, IdSource> = tidesift_proto::composite_source!(
+    ArraySource::new([id_source(0, 1), id_source(1, 1)]),
+    id_source(2, 1),
+  );
+  let mut mixed_order = Vec::new();
+  while let Some(branch) = mixed.next_item().unwrap() {
+    let id = match branch {
+      VenueBranch::Left(item) => payload(item.into_value()),
+      VenueBranch::Right(item) => payload(item),
+    };
+    mixed_order.push(id);
+  }
+  assert_eq!(mixed_order, vec![0, 1, 2]);
 }
 
 #[test]

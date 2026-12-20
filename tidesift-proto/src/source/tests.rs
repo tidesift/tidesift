@@ -356,6 +356,119 @@ fn composite_source_equal_service_and_linear_polls_with_idle_intermediates() {
   assert_eq!(idle_polls.get(), 4 * 6);
 }
 
+fn tagged_source(id: u8, count: u64) -> MockSource<u64, u8> {
+  let ts = Timestamp::UNIX_EPOCH;
+  MockSource::new(
+    (0..count).map(move |seq| Ok(SourceItem::Event(EventEnvelope::new(Some(ts), ts, seq, id)))),
+  )
+}
+
+#[test]
+fn array_source_round_robin_tags_indices_and_skips_idle_slots() {
+  let mut array = ArraySource::new([
+    tagged_source(0, 2),
+    tagged_source(1, 0),
+    tagged_source(2, 3),
+  ]);
+  assert_eq!(array.len(), 3);
+  assert!(!array.is_empty());
+
+  let mut order = std::vec::Vec::new();
+  while let Some(item) = array.next_item().unwrap() {
+    let (index, item) = item.into_parts();
+    assert_eq!(usize::from(*item.as_event().unwrap().payload()), index);
+    order.push(index);
+  }
+  // Idle slot 1 is skipped; slots 0 and 2 alternate until slot 0 drains.
+  assert_eq!(order, std::vec![0, 2, 0, 2, 2]);
+  assert!(array.next_item().unwrap().is_none());
+}
+
+#[test]
+fn array_source_tags_errors_and_controls_slots_by_index() {
+  let failing = MockSource::<u64, u8>::new([Err("boom")]);
+  let mut array = ArraySource::new([tagged_source(0, 0), failing]);
+
+  let err = array.next_item().unwrap_err();
+  assert_eq!(err.index(), 1);
+  assert_eq!(*err.value(), "boom");
+
+  assert_eq!(array.set_filter(1, "ETH-PERP"), Some(Ok(())));
+  assert_eq!(array.get(1).unwrap().filter, Some("ETH-PERP"));
+  assert_eq!(array.set_filter(2, "missing"), None);
+
+  assert_eq!(array.seek(0, Some(&9u64)), Some(Ok(())));
+  assert_eq!(array.get(0).unwrap().last_seek, Some(9u64));
+  assert_eq!(array.seek(2, None), None);
+
+  array.seek_all([Some(&3u64), None]).unwrap();
+  assert_eq!(array.sources()[0].last_seek, Some(3u64));
+  assert_eq!(array.sources()[1].last_seek, None);
+
+  let [first, second] = array.into_inner();
+  assert_eq!(first.last_seek, Some(3u64));
+  assert_eq!(second.filter, Some("ETH-PERP"));
+}
+
+#[test]
+fn zero_width_branches_never_receive_leaf_ranges() {
+  let mut empty = ArraySource::<MockSource<u64, u8>, 0>::new([]);
+  assert!(empty.is_empty());
+  assert!(empty.next_item().unwrap().is_none());
+
+  let mut empty_left = CompositeSource::new(
+    ArraySource::<MockSource<u64, u8>, 0>::new([]),
+    tagged_source(7, 2),
+  );
+  for _ in 0..2 {
+    let item = empty_left.next_item().unwrap().unwrap();
+    assert_eq!(
+      *item.into_right().unwrap().into_event().unwrap().payload(),
+      7
+    );
+  }
+  assert!(empty_left.next_item().unwrap().is_none());
+
+  let mut empty_right = CompositeSource::new(
+    tagged_source(3, 1),
+    ArraySource::<MockSource<u64, u8>, 0>::new([]),
+  );
+  let item = empty_right.next_item().unwrap().unwrap();
+  assert_eq!(
+    *item.into_left().unwrap().into_event().unwrap().payload(),
+    3
+  );
+  assert!(empty_right.next_item().unwrap().is_none());
+
+  let mut all_empty = CompositeSource::new(
+    ArraySource::<MockSource<u64, u8>, 0>::new([]),
+    ArraySource::<MockSource<u64, u8>, 0>::new([]),
+  );
+  assert!(all_empty.next_item().unwrap().is_none());
+}
+
+#[test]
+fn array_source_slots_are_individual_leaves_inside_composite() {
+  let mut tree = CompositeSource::new(
+    ArraySource::new([tagged_source(0, 2), tagged_source(1, 2)]),
+    tagged_source(2, 2),
+  );
+
+  let mut order = std::vec::Vec::new();
+  while let Some(branch) = tree.next_item().unwrap() {
+    let id = match branch {
+      VenueBranch::Left(item) => {
+        let (index, item) = item.into_parts();
+        assert_eq!(usize::from(*item.as_event().unwrap().payload()), index);
+        *item.as_event().unwrap().payload()
+      }
+      VenueBranch::Right(item) => *item.into_event().unwrap().payload(),
+    };
+    order.push(id);
+  }
+  assert_eq!(order, std::vec![0, 1, 2, 0, 1, 2]);
+}
+
 #[cfg(feature = "async")]
 mod async_tests {
   use core::{
@@ -1027,6 +1140,153 @@ mod async_tests {
     assert_eq!(pending_polls.get(), 6 * 14 + 14);
     assert!(chain.is_left_eof());
     assert!(chain.is_right_eof());
+  }
+
+  fn tagged_async(
+    pending_polls_per_item: usize,
+    id: u8,
+    count: u64,
+  ) -> StrictAsyncSource<u64, &'static str> {
+    let ts = Timestamp::UNIX_EPOCH;
+    let label: &'static str = match id {
+      0 => "a0",
+      1 => "a1",
+      _ => "a2",
+    };
+    StrictAsyncSource::new(
+      pending_polls_per_item,
+      (0..count).map(move |seq| {
+        Ok(SourceItem::Event(EventEnvelope::new(
+          Some(ts),
+          ts,
+          seq,
+          label,
+        )))
+      }),
+    )
+  }
+
+  #[test]
+  fn async_array_source_tracks_eof_per_slot_and_reactivates_on_seek() {
+    let ts = Timestamp::UNIX_EPOCH;
+    let mut array = ArraySource::new([
+      tagged_async(0, 0, 2),
+      tagged_async(1, 1, 1),
+      tagged_async(0, 2, 0),
+    ]);
+
+    let mut order = std::vec::Vec::new();
+    while let Some(item) = drive(array.next_item_async()).unwrap() {
+      order.push(item.index());
+    }
+    // Slot 1 needs one pending poll per item, so slot 0 is served again while it waits.
+    assert_eq!(order, std::vec![0, 0, 1]);
+    assert!(array.is_all_eof());
+    assert_eq!(array.is_eof(0), Some(true));
+    assert_eq!(array.is_eof(1), Some(true));
+    assert_eq!(array.is_eof(2), Some(true));
+    assert_eq!(array.is_eof(3), None);
+
+    // Finished slots are never polled again (StrictAsyncSource panics on re-poll after EOF).
+    let polls: std::vec::Vec<usize> = array.sources().iter().map(|s| s.poll_count).collect();
+    assert!(drive(array.next_item_async()).unwrap().is_none());
+    let polls_after: std::vec::Vec<usize> = array.sources().iter().map(|s| s.poll_count).collect();
+    assert_eq!(polls, polls_after);
+
+    // A failed seek keeps the slot at EOF; an out-of-range seek reports `None`.
+    array.get_mut(0).unwrap().fail_next_seek = true;
+    assert_eq!(drive(array.seek_async(0, None)), Some(Err("seek failed")));
+    assert_eq!(array.is_eof(0), Some(true));
+    assert_eq!(drive(array.seek_async(9, None)), None);
+
+    // A successful seek reactivates only that slot.
+    array
+      .get_mut(1)
+      .unwrap()
+      .items
+      .push_back(Ok(SourceItem::Event(EventEnvelope::new(
+        Some(ts),
+        ts,
+        5u64,
+        "replayed",
+      ))));
+    assert_eq!(drive(array.seek_async(1, Some(&5u64))), Some(Ok(())));
+    assert_eq!(array.is_eof(1), Some(false));
+    assert!(!array.is_all_eof());
+    assert_eq!(array.get(1).unwrap().last_seek, Some(5u64));
+    let replayed = drive(array.next_item_async()).unwrap().unwrap();
+    assert_eq!(replayed.index(), 1);
+    assert_eq!(
+      *replayed.into_value().into_event().unwrap().payload(),
+      "replayed"
+    );
+    assert!(drive(array.next_item_async()).unwrap().is_none());
+    assert!(array.is_all_eof());
+
+    // Explicit resets clear only the array's EOF flags; repositioning the venues themselves is the
+    // caller's job, which `seek_all_async` does for every slot.
+    assert!(!array.reset_eof(7));
+    assert!(array.reset_eof(2));
+    assert_eq!(array.is_eof(2), Some(false));
+    array.reset_all_eof();
+    assert!(!array.is_all_eof());
+    for slot in 0..3 {
+      assert_eq!(array.is_eof(slot), Some(false));
+    }
+    drive(array.seek_all_async([Some(&1u64), Some(&2u64), None])).unwrap();
+    assert!(!array.is_all_eof());
+    assert_eq!(array.get(0).unwrap().last_seek, Some(1u64));
+    assert_eq!(array.get(2).unwrap().last_seek, None);
+    assert!(drive(array.next_item_async()).unwrap().is_none());
+    assert!(array.is_all_eof());
+  }
+
+  #[test]
+  fn async_zero_width_branches_are_exhausted_without_polling() {
+    let mut empty = ArraySource::<StrictAsyncSource<u64, &'static str>, 0>::new([]);
+    assert!(empty.is_all_eof());
+    assert!(drive(empty.next_item_async()).unwrap().is_none());
+
+    let mut tree = CompositeSource::new(
+      ArraySource::<StrictAsyncSource<u64, &'static str>, 0>::new([]),
+      tagged_async(1, 0, 2),
+    );
+    for _ in 0..2 {
+      let item = drive(tree.next_item_async()).unwrap().unwrap();
+      assert_eq!(
+        *item.into_right().unwrap().into_event().unwrap().payload(),
+        "a0"
+      );
+    }
+    assert!(drive(tree.next_item_async()).unwrap().is_none());
+    assert!(tree.is_right_eof());
+
+    let mut all_empty = CompositeSource::new(
+      ArraySource::<StrictAsyncSource<u64, &'static str>, 0>::new([]),
+      ArraySource::<StrictAsyncSource<u64, &'static str>, 0>::new([]),
+    );
+    assert!(drive(all_empty.next_item_async()).unwrap().is_none());
+  }
+
+  #[test]
+  fn async_array_source_slots_share_composite_round_robin() {
+    let mut tree = CompositeSource::new(
+      ArraySource::new([tagged_async(0, 0, 2), tagged_async(0, 1, 2)]),
+      tagged_async(0, 2, 2),
+    );
+
+    let mut order = std::vec::Vec::new();
+    while let Some(branch) = drive(tree.next_item_async()).unwrap() {
+      let label = match branch {
+        VenueBranch::Left(item) => *item.into_value().into_event().unwrap().payload(),
+        VenueBranch::Right(item) => *item.into_event().unwrap().payload(),
+      };
+      order.push(label);
+    }
+    assert_eq!(order, std::vec!["a0", "a1", "a2", "a0", "a1", "a2"]);
+    assert!(tree.is_left_eof());
+    assert!(tree.is_right_eof());
+    assert!(tree.left().is_all_eof());
   }
 }
 
