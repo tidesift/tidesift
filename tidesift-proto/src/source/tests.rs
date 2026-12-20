@@ -277,6 +277,85 @@ fn composite_source_chained_joins_give_linear_round_robin_fairness() {
   );
 }
 
+#[test]
+fn composite_source_equal_service_and_linear_polls_with_idle_intermediates() {
+  use core::cell::Cell;
+  use std::rc::Rc;
+
+  struct CountingIdleSource(Rc<Cell<usize>>);
+
+  impl MarketSource for CountingIdleSource {
+    type Checkpoint = u64;
+    type Event = u8;
+    type Filter = ();
+    type Error = &'static str;
+
+    fn set_filter(&mut self, (): ()) -> Result<(), Self::Error> {
+      Ok(())
+    }
+
+    fn seek(&mut self, _: Option<&u64>) -> Result<(), Self::Error> {
+      Ok(())
+    }
+
+    fn next_item(&mut self) -> NextItem<u64, u8, Self::Error> {
+      self.0.set(self.0.get() + 1);
+      Ok(None)
+    }
+  }
+
+  let ts = Timestamp::UNIX_EPOCH;
+  let make_ready = |id: u8, count: u64| {
+    MockSource::new(
+      (0..count).map(move |seq| Ok(SourceItem::Event(EventEnvelope::new(Some(ts), ts, seq, id)))),
+    )
+  };
+
+  // Three-leaf composite with idle middle branch must serve A and C strictly 1:1.
+  let idle_mid_polls = Rc::new(Cell::new(0usize));
+  let mut trio = CompositeSource::new(make_ready(1, 4), CountingIdleSource(idle_mid_polls.clone()))
+    .join(make_ready(3, 4));
+  let mut trio_out = std::vec::Vec::new();
+  while let Some(branch) = trio.next_item().unwrap() {
+    let id = match branch {
+      VenueBranch::Right(item) => *item.into_event().unwrap().payload(),
+      VenueBranch::Left(VenueBranch::Left(item)) => *item.into_event().unwrap().payload(),
+      VenueBranch::Left(VenueBranch::Right(_)) => unreachable!("idle source emits no items"),
+    };
+    trio_out.push(id);
+  }
+  assert_eq!(trio_out, std::vec![1, 3, 1, 3, 1, 3, 1, 3]);
+  // Four cycles plus one final all-idle sweep = 5 polls of the idle leaf.
+  assert_eq!(idle_mid_polls.get(), 5);
+
+  // Eight-leaf chained composite with 6 idle intermediate venues: 1:1 service and linear polls.
+  let idle_polls = Rc::new(Cell::new(0usize));
+  let mut chain = CompositeSource::new(make_ready(0, 4), CountingIdleSource(idle_polls.clone()))
+    .join(CountingIdleSource(idle_polls.clone()))
+    .join(CountingIdleSource(idle_polls.clone()))
+    .join(CountingIdleSource(idle_polls.clone()))
+    .join(CountingIdleSource(idle_polls.clone()))
+    .join(CountingIdleSource(idle_polls.clone()))
+    .join(make_ready(7, 4));
+
+  let mut chain_out = std::vec::Vec::new();
+  for _ in 0..8 {
+    let branch = chain.next_item().unwrap().unwrap();
+    let id = match branch {
+      VenueBranch::Right(item) => *item.into_event().unwrap().payload(),
+      VenueBranch::Left(b) => match b {
+        VenueBranch::Left(VenueBranch::Left(VenueBranch::Left(VenueBranch::Left(
+          VenueBranch::Left(VenueBranch::Left(item)),
+        )))) => *item.into_event().unwrap().payload(),
+        _ => unreachable!("idle intermediate sources emit no items"),
+      },
+    };
+    chain_out.push(id);
+  }
+  assert_eq!(chain_out, std::vec![0, 7, 0, 7, 0, 7, 0, 7]);
+  assert_eq!(idle_polls.get(), 4 * 6);
+}
+
 #[cfg(feature = "async")]
 mod async_tests {
   use core::{
@@ -746,6 +825,207 @@ mod async_tests {
     assert!(drive(composite.next_item_async()).unwrap().is_none());
     assert_eq!(composite.left().async_polls, 1);
     assert_eq!(composite.right().async_polls, 1);
+  }
+
+  #[test]
+  fn async_composite_equal_service_and_bounded_polls_with_pending_and_eof_intermediates() {
+    use core::cell::Cell;
+    use std::rc::Rc;
+
+    struct TogglePendingAsync {
+      polls: Rc<Cell<usize>>,
+      finish: Rc<Cell<bool>>,
+      eof_emitted: bool,
+    }
+
+    impl TogglePendingAsync {
+      fn new(polls: Rc<Cell<usize>>, finish: Rc<Cell<bool>>) -> Self {
+        Self {
+          polls,
+          finish,
+          eof_emitted: false,
+        }
+      }
+    }
+
+    impl AsyncMarketSource for TogglePendingAsync {
+      type Checkpoint = u64;
+      type Event = u8;
+      type Filter = ();
+      type Error = &'static str;
+
+      fn set_filter(&mut self, (): ()) -> impl Future<Output = Result<(), Self::Error>> {
+        core::future::ready(Ok(()))
+      }
+
+      fn seek(&mut self, _: Option<&u64>) -> impl Future<Output = Result<(), Self::Error>> {
+        self.eof_emitted = false;
+        core::future::ready(Ok(()))
+      }
+
+      fn poll_next_item(&mut self, cx: &mut Context<'_>) -> Poll<NextItem<u64, u8, Self::Error>> {
+        assert!(!self.eof_emitted, "polled intermediate branch after EOF");
+        self.polls.set(self.polls.get() + 1);
+        if self.finish.get() {
+          self.eof_emitted = true;
+          Poll::Ready(Ok(None))
+        } else {
+          cx.waker().wake_by_ref();
+          Poll::Pending
+        }
+      }
+    }
+
+    let ts = Timestamp::UNIX_EPOCH;
+    let make_ready = |id: u8, count: u64| {
+      StrictAsyncSource::new(
+        0,
+        (0..count).map(move |seq| Ok(SourceItem::Event(EventEnvelope::new(Some(ts), ts, seq, id)))),
+      )
+    };
+
+    // 1. Three-leaf composite with a pending middle branch that recovers once then hits EOF.
+    let mid_pending = StrictAsyncSource::new(
+      2,
+      [Ok(SourceItem::Event(EventEnvelope::new(
+        Some(ts),
+        ts,
+        0u64,
+        2u8,
+      )))],
+    );
+    let mut trio = CompositeSource::new(make_ready(1, 5), mid_pending).join(make_ready(3, 5));
+    let mut trio_out = std::vec::Vec::new();
+    while let Some(branch) = drive(trio.next_item_async()).unwrap() {
+      let id = match branch {
+        VenueBranch::Right(item) => *item.into_event().unwrap().payload(),
+        VenueBranch::Left(VenueBranch::Left(item)) => *item.into_event().unwrap().payload(),
+        VenueBranch::Left(VenueBranch::Right(item)) => *item.into_event().unwrap().payload(),
+      };
+      trio_out.push(id);
+    }
+    assert_eq!(trio_out, std::vec![1, 3, 1, 3, 1, 2, 3, 1, 3, 1, 3]);
+    assert!(trio.is_left_eof());
+    assert!(trio.is_right_eof());
+
+    // 2. Three-leaf composite with an immediately exhausted middle branch: 1:1 service and 1 poll.
+    let mut trio_eof =
+      CompositeSource::new(make_ready(1, 4), StrictAsyncSource::new(0, [])).join(make_ready(3, 4));
+    let mut trio_eof_out = std::vec::Vec::new();
+    while let Some(branch) = drive(trio_eof.next_item_async()).unwrap() {
+      let id = match branch {
+        VenueBranch::Right(item) => *item.into_event().unwrap().payload(),
+        VenueBranch::Left(VenueBranch::Left(item)) => *item.into_event().unwrap().payload(),
+        VenueBranch::Left(VenueBranch::Right(_)) => unreachable!("empty branch emits no items"),
+      };
+      trio_eof_out.push(id);
+    }
+    assert_eq!(trio_eof_out, std::vec![1, 3, 1, 3, 1, 3, 1, 3]);
+    assert_eq!(trio_eof.left().right().poll_count, 1);
+
+    // 3. Sixteen-leaf chain: V0 ready, V1..V14 pending then EOF, V15 ready.
+    let pending_polls = Rc::new(Cell::new(0usize));
+    let finish_intermediates = Rc::new(Cell::new(false));
+    let make_mid = || TogglePendingAsync::new(pending_polls.clone(), finish_intermediates.clone());
+
+    let mut chain = CompositeSource::new(make_ready(0, 6), make_mid())
+      .join(make_mid())
+      .join(make_mid())
+      .join(make_mid())
+      .join(make_mid())
+      .join(make_mid())
+      .join(make_mid())
+      .join(make_mid())
+      .join(make_mid())
+      .join(make_mid())
+      .join(make_mid())
+      .join(make_mid())
+      .join(make_mid())
+      .join(make_mid())
+      .join(make_ready(15, 6));
+
+    // Phase 1: 12 outputs while 14 intermediate branches are Pending.
+    let mut phase1 = std::vec::Vec::new();
+    for _ in 0..12 {
+      let branch = drive(chain.next_item_async()).unwrap().unwrap();
+      let id = match branch {
+        VenueBranch::Right(item) => *item.into_event().unwrap().payload(),
+        VenueBranch::Left(b) => match b {
+          VenueBranch::Left(VenueBranch::Left(VenueBranch::Left(VenueBranch::Left(
+            VenueBranch::Left(VenueBranch::Left(VenueBranch::Left(VenueBranch::Left(
+              VenueBranch::Left(VenueBranch::Left(VenueBranch::Left(VenueBranch::Left(
+                VenueBranch::Left(VenueBranch::Left(item)),
+              )))),
+            )))),
+          )))) => *item.into_event().unwrap().payload(),
+          _ => unreachable!("pending intermediate branches emit no items"),
+        },
+      };
+      phase1.push(id);
+    }
+    assert_eq!(phase1, std::vec![0, 15, 0, 15, 0, 15, 0, 15, 0, 15, 0, 15]);
+    // Exactly 1 poll per pending intermediate branch per 2-output cycle (6 * 14 = 84).
+    assert_eq!(pending_polls.get(), 6 * 14);
+
+    // Phase 2: exhaust all 14 intermediate branches and continue serving V0 and V15 1:1.
+    finish_intermediates.set(true);
+    for seq in 6..9 {
+      chain
+        .left_mut()
+        .left_mut()
+        .left_mut()
+        .left_mut()
+        .left_mut()
+        .left_mut()
+        .left_mut()
+        .left_mut()
+        .left_mut()
+        .left_mut()
+        .left_mut()
+        .left_mut()
+        .left_mut()
+        .left_mut()
+        .left_mut()
+        .items
+        .push_back(Ok(SourceItem::Event(EventEnvelope::new(
+          Some(ts),
+          ts,
+          seq,
+          0u8,
+        ))));
+      chain
+        .right_mut()
+        .items
+        .push_back(Ok(SourceItem::Event(EventEnvelope::new(
+          Some(ts),
+          ts,
+          seq,
+          15u8,
+        ))));
+    }
+
+    let mut phase2 = std::vec::Vec::new();
+    while let Some(branch) = drive(chain.next_item_async()).unwrap() {
+      let id = match branch {
+        VenueBranch::Right(item) => *item.into_event().unwrap().payload(),
+        VenueBranch::Left(b) => match b {
+          VenueBranch::Left(VenueBranch::Left(VenueBranch::Left(VenueBranch::Left(
+            VenueBranch::Left(VenueBranch::Left(VenueBranch::Left(VenueBranch::Left(
+              VenueBranch::Left(VenueBranch::Left(VenueBranch::Left(VenueBranch::Left(
+                VenueBranch::Left(VenueBranch::Left(item)),
+              )))),
+            )))),
+          )))) => *item.into_event().unwrap().payload(),
+          _ => unreachable!("exhausted intermediate branches emit no items"),
+        },
+      };
+      phase2.push(id);
+    }
+    assert_eq!(phase2, std::vec![0, 15, 0, 15, 0, 15]);
+    // Each intermediate branch was polled strictly once to observe EOF (+14), then never again.
+    assert_eq!(pending_polls.get(), 6 * 14 + 14);
+    assert!(chain.is_left_eof());
+    assert!(chain.is_right_eof());
   }
 }
 

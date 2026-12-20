@@ -469,35 +469,41 @@ const fn normalized_leaf_count(count: usize) -> usize {
 }
 
 #[inline]
-const fn branch_weights(left_leaves: usize, right_leaves: usize) -> (usize, usize) {
-  let lw = normalized_leaf_count(left_leaves);
-  let rw = normalized_leaf_count(right_leaves);
+const fn split_leaf_counts(left: usize, right: usize) -> (usize, usize, usize) {
+  let lw = normalized_leaf_count(left);
+  let rw = normalized_leaf_count(right);
   match lw.checked_add(rw) {
-    Some(total) => (lw, total),
+    Some(total) => (lw, rw, total),
     None => {
-      let lw_half = if lw / 2 == 0 { 1 } else { lw / 2 };
-      let rw_half = if rw / 2 == 0 { 1 } else { rw / 2 };
-      (lw_half, lw_half + rw_half)
+      let half = usize::MAX / 2;
+      let lw_cap = if lw > half { half } else { lw };
+      let rw_cap = if rw > half { half } else { rw };
+      (lw_cap, rw_cap, lw_cap + rw_cap)
     }
   }
 }
 
 #[inline]
-const fn advance_turn(turn: usize, total: usize) -> usize {
-  match turn.checked_add(1) {
+const fn advance_cursor(leaf_index: usize, total: usize) -> usize {
+  match leaf_index.checked_add(1) {
     Some(next) if next < total => next,
     _ => 0,
   }
 }
+
+/// Outcome of polling a leaf range inside a [`SourcePoll`] or `AsyncSourcePoll` tree.
+///
+/// `Some((leaf_index, result))` carries the 0-based index of the leaf within the polled subtree
+/// that produced an item or error; `None` indicates no leaf in the polled range produced a value.
+pub type LeafPoll<T, E> = Option<(usize, Result<T, E>)>;
 
 /// Synchronous polling interface unifying single-venue [`MarketSource`]s and nested
 /// [`CompositeSource`] trees.
 pub trait SourcePoll {
   /// Number of single-venue leaf sources represented by this source or composite tree.
   ///
-  /// [`CompositeSource`] weights round-robin turns by leaf count so chained `.join()` trees poll
-  /// every venue with `O(N)` bounded delay instead of giving older branches exponentially fewer
-  /// turns.
+  /// Single-venue sources inherit the default `1`. Custom multi-leaf combinators overriding
+  /// `LEAF_COUNT > 1` must also override [`Self::poll_leaf_range`] consistently.
   const LEAF_COUNT: usize = 1;
 
   /// Output item yielded by this source or composite tree.
@@ -511,6 +517,24 @@ pub trait SourcePoll {
   ///
   /// Returns [`Self::Error`] if the underlying source encounters an error.
   fn poll_next_item(&mut self) -> Result<Option<Self::Item>, Self::Error>;
+
+  /// Polls leaves in the half-open index range `start..end` within `0..Self::LEAF_COUNT` without
+  /// wrapping around.
+  ///
+  /// Stops on the first leaf that yields an item or error and returns its 0-based leaf index
+  /// alongside the outcome so a parent [`CompositeSource`] can advance its tree-wide round-robin
+  /// cursor directly past the supplying leaf.
+  #[inline]
+  fn poll_leaf_range(&mut self, start: usize, end: usize) -> LeafPoll<Self::Item, Self::Error> {
+    if start >= end || start > 0 {
+      return None;
+    }
+    match self.poll_next_item() {
+      Ok(Some(item)) => Some((0, Ok(item))),
+      Err(err) => Some((0, Err(err))),
+      Ok(None) => None,
+    }
+  }
 }
 
 impl<S: MarketSource> SourcePoll for S {
@@ -530,9 +554,9 @@ impl<S: MarketSource> SourcePoll for S {
 pub trait AsyncSourcePoll {
   /// Number of single-venue leaf sources represented by this source or composite tree.
   ///
-  /// [`CompositeSource`] weights round-robin turns by leaf count so chained `.join()` trees poll
-  /// every venue with `O(N)` bounded delay instead of giving older branches exponentially fewer
-  /// turns.
+  /// Single-venue sources inherit the default `1`. Custom multi-leaf combinators overriding
+  /// `LEAF_COUNT > 1` must also override [`Self::poll_leaf_range_async`] and
+  /// [`Self::is_exhausted`] consistently.
   const LEAF_COUNT: usize = 1;
 
   /// Output item yielded by this source or composite tree.
@@ -549,6 +573,39 @@ pub trait AsyncSourcePoll {
     &mut self,
     cx: &mut core::task::Context<'_>,
   ) -> core::task::Poll<Result<Option<Self::Item>, Self::Error>>;
+
+  /// Polls leaves in the half-open index range `start..end` within `0..Self::LEAF_COUNT` without
+  /// wrapping around.
+  ///
+  /// Returns `Poll::Ready(Some((leaf_index, result)))` as soon as a leaf produces an item or
+  /// error, `Poll::Pending` if no leaf in `start..end` was ready and at least one returned
+  /// `Poll::Pending`, or `Poll::Ready(None)` if every leaf in `start..end` is at terminal EOF.
+  #[inline]
+  fn poll_leaf_range_async(
+    &mut self,
+    start: usize,
+    end: usize,
+    cx: &mut core::task::Context<'_>,
+  ) -> core::task::Poll<LeafPoll<Self::Item, Self::Error>> {
+    use core::task::Poll;
+
+    if start >= end || start > 0 {
+      return Poll::Ready(None);
+    }
+    match self.poll_next_item_async(cx) {
+      Poll::Ready(Ok(Some(item))) => Poll::Ready(Some((0, Ok(item)))),
+      Poll::Ready(Err(err)) => Poll::Ready(Some((0, Err(err)))),
+      Poll::Ready(Ok(None)) => Poll::Ready(None),
+      Poll::Pending => Poll::Pending,
+    }
+  }
+
+  /// Returns `true` when this source or composite subtree is known to have reached terminal EOF
+  /// across all of its leaves.
+  #[inline]
+  fn is_exhausted(&self) -> bool {
+    false
+  }
 }
 
 #[cfg(feature = "async")]
@@ -587,17 +644,19 @@ pub type AsyncCompositeError<L, R> =
 /// Zero-overhead generic combinator composing multiple venue sources while preserving each
 /// venue's independent [`Checkpoint`] and [`ContinuityEvent`].
 ///
-/// Polling uses leaf-weighted round-robin scheduling so every venue in an arbitrarily nested or
-/// `.join()`-chained tree receives equal turns with `O(N)` bounded delay rather than starving
-/// deeper branches. Synchronous and asynchronous cursors track independent scheduling state, and
-/// async EOF is managed exclusively by async seek and explicit reset methods.
+/// Polling sweeps leaves using a tree-wide round-robin cursor that advances directly past the leaf
+/// that supplied the item or error. Every ready venue receives equal 1:1 service regardless of
+/// tree nesting or idle/pending/EOF neighbors, and each pending venue is polled at most once per
+/// full cycle (`O(N)` work per cycle). Synchronous and asynchronous cursors track independent
+/// scheduling state, and async EOF is managed exclusively by async seek and explicit reset
+/// methods.
 #[derive(Debug, Clone)]
 pub struct CompositeSource<L, R> {
   left: L,
   right: R,
-  turn: usize,
+  cursor: usize,
   #[cfg(feature = "async")]
-  async_turn: usize,
+  async_cursor: usize,
   #[cfg(feature = "async")]
   left_eof: bool,
   #[cfg(feature = "async")]
@@ -605,15 +664,15 @@ pub struct CompositeSource<L, R> {
 }
 
 impl<L, R> CompositeSource<L, R> {
-  /// Combines two sources into a fair leaf-weighted round-robin composite source.
+  /// Combines two sources into a fair leaf-indexed round-robin composite source.
   #[inline]
   pub const fn new(left: L, right: R) -> Self {
     Self {
       left,
       right,
-      turn: 0,
+      cursor: 0,
       #[cfg(feature = "async")]
-      async_turn: 0,
+      async_cursor: 0,
       #[cfg(feature = "async")]
       left_eof: false,
       #[cfg(feature = "async")]
@@ -709,52 +768,73 @@ impl<L, R> CompositeSource<L, R> {
 }
 
 impl<L: SourcePoll, R: SourcePoll> SourcePoll for CompositeSource<L, R> {
-  const LEAF_COUNT: usize =
-    normalized_leaf_count(L::LEAF_COUNT).saturating_add(normalized_leaf_count(R::LEAF_COUNT));
+  const LEAF_COUNT: usize = split_leaf_counts(L::LEAF_COUNT, R::LEAF_COUNT).2;
 
   type Item = VenueBranch<L::Item, R::Item>;
   type Error = VenueBranch<L::Error, R::Error>;
 
-  fn poll_next_item(&mut self) -> Result<Option<Self::Item>, Self::Error> {
-    let (left_weight, total) = branch_weights(L::LEAF_COUNT, R::LEAF_COUNT);
-    if self.turn < left_weight {
-      match self.left.poll_next_item() {
-        Ok(Some(item)) => {
-          self.turn = advance_turn(self.turn, total);
-          Ok(Some(VenueBranch::Left(item)))
-        }
-        Err(err) => {
-          self.turn = advance_turn(self.turn, total);
-          Err(VenueBranch::Left(err))
-        }
-        Ok(None) => match self.right.poll_next_item() {
-          Ok(Some(item)) => Ok(Some(VenueBranch::Right(item))),
-          Err(err) => Err(VenueBranch::Right(err)),
-          Ok(None) => Ok(None),
-        },
-      }
-    } else {
-      match self.right.poll_next_item() {
-        Ok(Some(item)) => {
-          self.turn = advance_turn(self.turn, total);
-          Ok(Some(VenueBranch::Right(item)))
-        }
-        Err(err) => {
-          self.turn = advance_turn(self.turn, total);
-          Err(VenueBranch::Right(err))
-        }
-        Ok(None) => match self.left.poll_next_item() {
-          Ok(Some(item)) => Ok(Some(VenueBranch::Left(item))),
+  fn poll_leaf_range(&mut self, start: usize, end: usize) -> LeafPoll<Self::Item, Self::Error> {
+    let (lw, rw, total) = split_leaf_counts(L::LEAF_COUNT, R::LEAF_COUNT);
+    let end = end.min(total);
+    if start >= end {
+      return None;
+    }
+
+    if start < lw {
+      let left_end = end.min(lw);
+      let child_end = if left_end == lw {
+        normalized_leaf_count(L::LEAF_COUNT)
+      } else {
+        left_end
+      };
+      if let Some((idx, res)) = self.left.poll_leaf_range(start, child_end) {
+        let mapped = match res {
+          Ok(item) => Ok(VenueBranch::Left(item)),
           Err(err) => Err(VenueBranch::Left(err)),
-          Ok(None) => Ok(None),
-        },
+        };
+        return Some((idx.min(lw - 1), mapped));
       }
     }
+
+    if end > lw {
+      let right_start = start.saturating_sub(lw);
+      let right_end = end - lw;
+      let child_end = if right_end == rw {
+        normalized_leaf_count(R::LEAF_COUNT)
+      } else {
+        right_end
+      };
+      if let Some((idx, res)) = self.right.poll_leaf_range(right_start, child_end) {
+        let mapped = match res {
+          Ok(item) => Ok(VenueBranch::Right(item)),
+          Err(err) => Err(VenueBranch::Right(err)),
+        };
+        return Some((lw + idx.min(rw - 1), mapped));
+      }
+    }
+
+    None
+  }
+
+  fn poll_next_item(&mut self) -> Result<Option<Self::Item>, Self::Error> {
+    let total = Self::LEAF_COUNT;
+    let start = if self.cursor < total { self.cursor } else { 0 };
+
+    if let Some((winner, res)) = self
+      .poll_leaf_range(start, total)
+      .or_else(|| self.poll_leaf_range(0, start))
+    {
+      self.cursor = advance_cursor(winner, total);
+      return res.map(Some);
+    }
+
+    Ok(None)
   }
 }
 
 impl<L: SourcePoll, R: SourcePoll> CompositeSource<L, R> {
-  /// Polls the next tagged item from either branch using leaf-weighted round-robin priority.
+  /// Polls the next tagged item from either branch using tree-wide leaf-indexed round-robin
+  /// priority.
   ///
   /// # Errors
   ///
@@ -842,11 +922,95 @@ impl<L: MarketSource, R: MarketSource> CompositeSource<L, R> {
 #[cfg(feature = "async")]
 #[cfg_attr(docsrs, doc(cfg(feature = "async")))]
 impl<L: AsyncSourcePoll, R: AsyncSourcePoll> AsyncSourcePoll for CompositeSource<L, R> {
-  const LEAF_COUNT: usize =
-    normalized_leaf_count(L::LEAF_COUNT).saturating_add(normalized_leaf_count(R::LEAF_COUNT));
+  const LEAF_COUNT: usize = split_leaf_counts(L::LEAF_COUNT, R::LEAF_COUNT).2;
 
   type Item = VenueBranch<L::Item, R::Item>;
   type Error = VenueBranch<L::Error, R::Error>;
+
+  #[inline]
+  fn is_exhausted(&self) -> bool {
+    self.left_eof && self.right_eof
+  }
+
+  fn poll_leaf_range_async(
+    &mut self,
+    start: usize,
+    end: usize,
+    cx: &mut core::task::Context<'_>,
+  ) -> core::task::Poll<LeafPoll<Self::Item, Self::Error>> {
+    use core::task::Poll;
+
+    if start >= end || (self.left_eof && self.right_eof) {
+      return Poll::Ready(None);
+    }
+
+    let (lw, rw, total) = split_leaf_counts(L::LEAF_COUNT, R::LEAF_COUNT);
+    let end = end.min(total);
+    if start >= end {
+      return Poll::Ready(None);
+    }
+
+    let mut any_pending = false;
+
+    if start < lw && !self.left_eof {
+      let left_end = end.min(lw);
+      let left_full = start == 0 && left_end == lw;
+      let child_end = if left_end == lw {
+        normalized_leaf_count(L::LEAF_COUNT)
+      } else {
+        left_end
+      };
+      match self.left.poll_leaf_range_async(start, child_end, cx) {
+        Poll::Ready(Some((idx, Ok(item)))) => {
+          return Poll::Ready(Some((idx.min(lw - 1), Ok(VenueBranch::Left(item)))));
+        }
+        Poll::Ready(Some((idx, Err(err)))) => {
+          return Poll::Ready(Some((idx.min(lw - 1), Err(VenueBranch::Left(err)))));
+        }
+        Poll::Ready(None) => {
+          if left_full || self.left.is_exhausted() {
+            self.left_eof = true;
+          }
+        }
+        Poll::Pending => {
+          any_pending = true;
+        }
+      }
+    }
+
+    if end > lw && !self.right_eof {
+      let right_start = start.saturating_sub(lw);
+      let right_end = end - lw;
+      let right_full = right_start == 0 && right_end == rw;
+      let child_end = if right_end == rw {
+        normalized_leaf_count(R::LEAF_COUNT)
+      } else {
+        right_end
+      };
+      match self.right.poll_leaf_range_async(right_start, child_end, cx) {
+        Poll::Ready(Some((idx, Ok(item)))) => {
+          return Poll::Ready(Some((lw + idx.min(rw - 1), Ok(VenueBranch::Right(item)))));
+        }
+        Poll::Ready(Some((idx, Err(err)))) => {
+          return Poll::Ready(Some((lw + idx.min(rw - 1), Err(VenueBranch::Right(err)))));
+        }
+        Poll::Ready(None) => {
+          if right_full || self.right.is_exhausted() {
+            self.right_eof = true;
+          }
+        }
+        Poll::Pending => {
+          any_pending = true;
+        }
+      }
+    }
+
+    if any_pending {
+      Poll::Pending
+    } else {
+      Poll::Ready(None)
+    }
+  }
 
   fn poll_next_item_async(
     &mut self,
@@ -858,75 +1022,45 @@ impl<L: AsyncSourcePoll, R: AsyncSourcePoll> AsyncSourcePoll for CompositeSource
       return Poll::Ready(Ok(None));
     }
 
-    let (left_weight, total) = branch_weights(L::LEAF_COUNT, R::LEAF_COUNT);
-    if self.async_turn < left_weight {
-      if !self.left_eof {
-        match self.left.poll_next_item_async(cx) {
-          Poll::Ready(Ok(Some(item))) => {
-            self.async_turn = advance_turn(self.async_turn, total);
-            return Poll::Ready(Ok(Some(VenueBranch::Left(item))));
-          }
-          Poll::Ready(Err(err)) => {
-            self.async_turn = advance_turn(self.async_turn, total);
-            return Poll::Ready(Err(VenueBranch::Left(err)));
-          }
-          Poll::Ready(Ok(None)) => {
-            self.left_eof = true;
-          }
-          Poll::Pending => {}
-        }
-      }
-      if !self.right_eof {
-        match self.right.poll_next_item_async(cx) {
-          Poll::Ready(Ok(Some(item))) => {
-            return Poll::Ready(Ok(Some(VenueBranch::Right(item))));
-          }
-          Poll::Ready(Err(err)) => {
-            return Poll::Ready(Err(VenueBranch::Right(err)));
-          }
-          Poll::Ready(Ok(None)) => {
-            self.right_eof = true;
-          }
-          Poll::Pending => {}
-        }
-      }
+    let total = Self::LEAF_COUNT;
+    let start = if self.async_cursor < total {
+      self.async_cursor
     } else {
-      if !self.right_eof {
-        match self.right.poll_next_item_async(cx) {
-          Poll::Ready(Ok(Some(item))) => {
-            self.async_turn = advance_turn(self.async_turn, total);
-            return Poll::Ready(Ok(Some(VenueBranch::Right(item))));
-          }
-          Poll::Ready(Err(err)) => {
-            self.async_turn = advance_turn(self.async_turn, total);
-            return Poll::Ready(Err(VenueBranch::Right(err)));
-          }
-          Poll::Ready(Ok(None)) => {
-            self.right_eof = true;
-          }
-          Poll::Pending => {}
-        }
+      0
+    };
+
+    let mut any_pending = false;
+
+    match self.poll_leaf_range_async(start, total, cx) {
+      Poll::Ready(Some((winner, res))) => {
+        self.async_cursor = advance_cursor(winner, total);
+        return Poll::Ready(res.map(Some));
       }
-      if !self.left_eof {
-        match self.left.poll_next_item_async(cx) {
-          Poll::Ready(Ok(Some(item))) => {
-            return Poll::Ready(Ok(Some(VenueBranch::Left(item))));
-          }
-          Poll::Ready(Err(err)) => {
-            return Poll::Ready(Err(VenueBranch::Left(err)));
-          }
-          Poll::Ready(Ok(None)) => {
-            self.left_eof = true;
-          }
-          Poll::Pending => {}
+      Poll::Ready(None) => {}
+      Poll::Pending => {
+        any_pending = true;
+      }
+    }
+
+    if start > 0 {
+      match self.poll_leaf_range_async(0, start, cx) {
+        Poll::Ready(Some((winner, res))) => {
+          self.async_cursor = advance_cursor(winner, total);
+          return Poll::Ready(res.map(Some));
+        }
+        Poll::Ready(None) => {}
+        Poll::Pending => {
+          any_pending = true;
         }
       }
     }
 
-    if self.left_eof && self.right_eof {
-      Poll::Ready(Ok(None))
-    } else {
+    if any_pending {
       Poll::Pending
+    } else {
+      self.left_eof = true;
+      self.right_eof = true;
+      Poll::Ready(Ok(None))
     }
   }
 }
@@ -934,9 +1068,9 @@ impl<L: AsyncSourcePoll, R: AsyncSourcePoll> AsyncSourcePoll for CompositeSource
 #[cfg(feature = "async")]
 #[cfg_attr(docsrs, doc(cfg(feature = "async")))]
 impl<L: AsyncSourcePoll, R: AsyncSourcePoll> CompositeSource<L, R> {
-  /// Asynchronously awaits the next tagged item from either branch using leaf-weighted round-robin
-  /// priority, preserving pending child state across sibling items and persisting terminal EOF
-  /// per branch until repositioned or explicitly reactivated.
+  /// Asynchronously awaits the next tagged item from either branch using tree-wide leaf-indexed
+  /// round-robin priority, preserving pending child state across sibling items and persisting
+  /// terminal EOF per branch until repositioned or explicitly reactivated.
   #[inline]
   pub fn next_item_async(
     &mut self,

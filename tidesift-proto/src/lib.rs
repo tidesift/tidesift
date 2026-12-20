@@ -38,6 +38,6 @@ pub use record::{Record, Timestamped};
 pub use source::{AsyncCompositeError, AsyncCompositeItem, AsyncMarketSource, AsyncSourcePoll};
 pub use source::{
   Checkpoint, CompositeError, CompositeItem, CompositeSource, ContinuityEvent, GapInfo, GapReason,
-  MarketSource, NextItem, SourceItem, SourcePoll, VenueBranch,
+  LeafPoll, MarketSource, NextItem, SourceItem, SourcePoll, VenueBranch,
 };
 pub use time::{EventEnvelope, SignedDuration, Span, Timestamp};
