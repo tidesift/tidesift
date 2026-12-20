@@ -1,6 +1,6 @@
 use super::*;
 use crate::{
-  codec::{ColumnDef, ColumnType, DecimalSpec, dialect},
+  codec::{ColumnDef, ColumnReader, ColumnType, DecimalSpec, RecordSchema, RowCodec, dialect},
   name::ColumnName,
   record::Timestamped,
   time::{Timestamp, civil},
@@ -29,18 +29,26 @@ impl Timestamped for BookTick {
 
 impl Columnar for BookTick {
   const TABLE: TableName = TableName::new("book_ticks");
+}
 
+impl<D: dialect::Dialect> RowCodec<D> for BookTick {
   fn schema() -> RecordSchema {
     RecordSchema::new(Self::TABLE, TICK_COLS)
   }
 
-  fn write_columns<W: ColumnWriter>(&self, writer: &mut W) -> Result<(), W::Error> {
+  fn write_columns<W>(&self, writer: &mut W) -> Result<(), W::Error>
+  where
+    W: ColumnWriter<Dialect = D>,
+  {
     writer.write_timestamp(&COL_TS, self.ts)?;
     writer.write_i64(&COL_MID, self.mid_price_ticks)?;
     Ok(())
   }
 
-  fn read_columns<R: ColumnReader>(reader: &mut R) -> Result<Self, R::Error> {
+  fn read_columns<R>(reader: &mut R) -> Result<Self, R::Error>
+  where
+    R: ColumnReader<Dialect = D>,
+  {
     let ts = reader.read_timestamp(&COL_TS)?;
     let mid_price_ticks = reader.read_i64(&COL_MID)?;
     Ok(Self {
@@ -91,8 +99,13 @@ impl<const N: usize> ColumnBatch for FixedTickBatch<N> {
   fn clear(&mut self) {
     self.len = 0;
   }
+}
 
-  fn write_row<W: ColumnWriter>(&self, index: usize, writer: &mut W) -> Result<bool, W::Error> {
+impl<const N: usize, D: dialect::Dialect> ColumnBatchCodec<D> for FixedTickBatch<N> {
+  fn write_row<W>(&self, index: usize, writer: &mut W) -> Result<bool, W::Error>
+  where
+    W: ColumnWriter<Dialect = D>,
+  {
     if index >= self.len {
       return Ok(false);
     }
@@ -208,7 +221,12 @@ fn columnar_works_without_identifiable_and_fixed_soa_batch() {
   };
 
   assert_eq!(BookTick::TABLE, "book_ticks");
-  assert_eq!(BookTick::schema().columns().len(), 2);
+  assert_eq!(
+    <BookTick as RowCodec<dialect::Parquet>>::schema()
+      .columns()
+      .len(),
+    2
+  );
   assert_eq!(tick1.event_time(), ts1);
 
   let mut batch = FixedTickBatch::<2>::new();

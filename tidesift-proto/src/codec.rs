@@ -696,11 +696,67 @@ pub trait ColumnAs<T, D: dialect::Dialect> {
     R: ColumnReader<Dialect = D>;
 }
 
+/// Marker trait for [`ColumnAs`] adapters that encode strictly non-null payloads.
+///
+/// Only adapters implementing `NonNullColumnAs` may be lifted into `Option<A>` to encode and
+/// decode `Option<T>`. Because `Option<A>` intentionally does **not** implement
+/// `NonNullColumnAs`, nested nullable adapters such as `Option<Option<Same>>` fail to compile
+/// instead of silently collapsing `None` and `Some(None)` into one `NULL` or probing
+/// [`ColumnReader::read_is_null`] twice:
+///
+/// ```compile_fail,E0277
+/// use tidesift_proto::{ColumnAs, ColumnType, Same, dialect};
+///
+/// const _: ColumnType =
+///   <Option<Option<Same>> as ColumnAs<Option<Option<u64>>, dialect::Memory>>::COLUMN_TYPE;
+/// ```
+///
+/// Implementations must never call [`ColumnWriter::write_null`] or
+/// [`ColumnReader::read_is_null`].
+pub trait NonNullColumnAs {}
+
+/// Dialect-specific schema, encoding, and decoding contract for a row type.
+///
+/// Parameterizing on `D: dialect::Dialect` allows a domain model to implement `RowCodec<D>` once
+/// generically for all dialects when using universal column primitives, or selectively for the
+/// dialects supported by its [`ColumnAs`] adapters, with a dialect-appropriate [`RecordSchema`].
+pub trait RowCodec<D: dialect::Dialect>: Sized {
+  /// Returns the durable column schema for this row type under dialect `D`.
+  ///
+  /// For types implementing [`Record`](crate::Record) or [`Columnar`](crate::Columnar), the
+  /// returned schema's table should match `TABLE`.
+  fn schema() -> RecordSchema;
+
+  /// Encodes all fields of this row into `writer`.
+  ///
+  /// The caller (storage backend) owns calling [`ColumnWriter::finish`] to verify completeness.
+  ///
+  /// # Errors
+  ///
+  /// Returns `W::Error` if writing any column fails.
+  fn write_columns<W>(&self, writer: &mut W) -> Result<(), W::Error>
+  where
+    W: ColumnWriter<Dialect = D>;
+
+  /// Decodes a row instance from `reader`.
+  ///
+  /// The caller (storage backend) owns calling [`ColumnReader::finish`] to verify completeness.
+  ///
+  /// # Errors
+  ///
+  /// Returns `R::Error` if reading or validating any column fails.
+  fn read_columns<R>(reader: &mut R) -> Result<Self, R::Error>
+  where
+    R: ColumnReader<Dialect = D>;
+}
+
 /// Identity [`ColumnAs`] adapter forwarding scalar primitives, timestamps, dates, fixed byte
 /// arrays, and (under `alloc` or `std`) `String`/`Vec<u8>` directly to [`ColumnWriter`] and
 /// [`ColumnReader`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct Same;
+
+impl NonNullColumnAs for Same {}
 
 macro_rules! impl_same_scalar {
   ($ty:ty, $col_ty:expr, $write_fn:ident, $read_fn:ident) => {
@@ -831,7 +887,7 @@ impl<D: dialect::Dialect> ColumnAs<std::vec::Vec<u8>, D> for Same {
 
 impl<A, T, D> ColumnAs<Option<T>, D> for Option<A>
 where
-  A: ColumnAs<T, D>,
+  A: NonNullColumnAs + ColumnAs<T, D>,
   D: dialect::Dialect,
 {
   const COLUMN_TYPE: ColumnType = A::COLUMN_TYPE;

@@ -1,15 +1,17 @@
-//! Public API integration tests covering dual-model (`Record` + `Columnar`) structs,
-//! multi-venue `CompositeSource`, const durable identifiers, `cower` policies, `async`, and
-//! `serde` feature tiers.
+//! Public API integration tests covering dual-model (`Record` + `Columnar`) structs with
+//! dialect-specific `RowCodec` / `ColumnBatchCodec` / `ColumnAs` adapters, multi-venue
+//! `CompositeSource`, const durable identifiers, `cower` policies, `async`, and `serde` feature
+//! tiers.
 
+use core::marker::PhantomData;
 use std::collections::VecDeque;
 
 use tidesift_proto::{
-  Checkpoint, ClonePolicy, ColumnBatch, ColumnDef, ColumnName, ColumnReader, ColumnType,
-  ColumnWriter, Columnar, CompositeSource, ContinuityEvent, DecimalSpec, EventEnvelope, FieldName,
-  GapInfo, GapReason, IdCow, Identifiable, MarketSource, NextItem, PipelineName, Record,
-  RecordSchema, SourceItem, TableName, Timestamp, Timestamped, VenueBranch, cower, dialect,
-  time::civil,
+  Checkpoint, ClonePolicy, ColumnAs, ColumnBatch, ColumnBatchCodec, ColumnDef, ColumnName,
+  ColumnReader, ColumnType, ColumnWriter, Columnar, CompositeSource, ContinuityEvent, DecimalSpec,
+  EventEnvelope, FieldName, GapInfo, GapReason, IdCow, Identifiable, MarketSource, NextItem,
+  NonNullColumnAs, PipelineName, Record, RecordSchema, RowCodec, Same, SourceItem, TableName,
+  Timestamp, Timestamped, VenueBranch, cower, dialect, time::civil,
 };
 
 const TRADE_TABLE: TableName = TableName::new("trades");
@@ -19,20 +21,63 @@ const COL_PRICE: ColumnName = ColumnName::new("price");
 const COL_SIZE: ColumnName = ColumnName::new("size");
 const PRICE_SPEC: DecimalSpec = DecimalSpec::new(38, 18);
 
-const TRADE_COLUMNS: &[ColumnDef] = &[
-  ColumnDef::new(COL_ID, ColumnType::U64),
-  ColumnDef::new(COL_EXCHANGE_TS, ColumnType::Timestamp),
-  ColumnDef::new(COL_PRICE, ColumnType::Decimal(PRICE_SPEC)),
-  ColumnDef::new(COL_SIZE, ColumnType::Decimal(PRICE_SPEC)),
-];
+/// Custom fixed-point decimal value persisted differently per dialect via `ColumnAs`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct FixedPrice(i128);
 
-/// Dual-model business struct implementing both OLTP `Record` and OLAP `Columnar`.
+struct PriceCodec;
+
+impl NonNullColumnAs for PriceCodec {}
+
+impl ColumnAs<FixedPrice, dialect::Parquet> for PriceCodec {
+  const COLUMN_TYPE: ColumnType = ColumnType::Decimal(PRICE_SPEC);
+
+  fn write_column<W>(value: &FixedPrice, name: &ColumnName, writer: &mut W) -> Result<(), W::Error>
+  where
+    W: ColumnWriter<Dialect = dialect::Parquet>,
+  {
+    writer.write_decimal(name, value.0, PRICE_SPEC)
+  }
+
+  fn read_column<R>(name: &ColumnName, reader: &mut R) -> Result<FixedPrice, R::Error>
+  where
+    R: ColumnReader<Dialect = dialect::Parquet>,
+  {
+    reader.read_decimal(name, PRICE_SPEC).map(FixedPrice)
+  }
+}
+
+impl ColumnAs<FixedPrice, dialect::Sqlite> for PriceCodec {
+  const COLUMN_TYPE: ColumnType = ColumnType::Utf8;
+
+  fn write_column<W>(value: &FixedPrice, name: &ColumnName, writer: &mut W) -> Result<(), W::Error>
+  where
+    W: ColumnWriter<Dialect = dialect::Sqlite>,
+  {
+    let text = format!("{}", value.0);
+    writer.write_str(name, &text)
+  }
+
+  fn read_column<R>(name: &ColumnName, reader: &mut R) -> Result<FixedPrice, R::Error>
+  where
+    R: ColumnReader<Dialect = dialect::Sqlite>,
+  {
+    reader.read_str(name, |s| {
+      s.parse::<i128>()
+        .map(FixedPrice)
+        .map_err(|_| R::invalid_value(name, "invalid decimal mantissa text"))
+    })
+  }
+}
+
+/// Dual-model business struct implementing both OLTP `Record` and OLAP `Columnar`, plus
+/// dialect-aware `RowCodec<D>` for every dialect supported by `PriceCodec`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct Trade {
   trade_id: u64,
   exchange_ts: Timestamp,
-  price_mantissa: i128,
-  size_mantissa: i128,
+  price: FixedPrice,
+  size: FixedPrice,
 }
 
 impl Identifiable for Trade {
@@ -53,42 +98,57 @@ impl Timestamped for Trade {
 
 impl Record for Trade {
   const TABLE: TableName = TRADE_TABLE;
-
-  fn schema() -> RecordSchema {
-    RecordSchema::new(TRADE_TABLE, TRADE_COLUMNS)
-  }
-
-  fn write_columns<W: ColumnWriter>(&self, writer: &mut W) -> Result<(), W::Error> {
-    writer.write_u64(&COL_ID, self.trade_id)?;
-    writer.write_timestamp(&COL_EXCHANGE_TS, self.exchange_ts)?;
-    writer.write_decimal(&COL_PRICE, self.price_mantissa, PRICE_SPEC)?;
-    writer.write_decimal(&COL_SIZE, self.size_mantissa, PRICE_SPEC)?;
-    Ok(())
-  }
-
-  fn read_columns<R: ColumnReader>(reader: &mut R) -> Result<Self, R::Error> {
-    Ok(Self {
-      trade_id: reader.read_u64(&COL_ID)?,
-      exchange_ts: reader.read_timestamp(&COL_EXCHANGE_TS)?,
-      price_mantissa: reader.read_decimal(&COL_PRICE, PRICE_SPEC)?,
-      size_mantissa: reader.read_decimal(&COL_SIZE, PRICE_SPEC)?,
-    })
-  }
 }
 
 impl Columnar for Trade {
-  const TABLE: TableName = <Self as Record>::TABLE;
+  const TABLE: TableName = TRADE_TABLE;
+}
 
+impl<D: dialect::Dialect> RowCodec<D> for Trade
+where
+  PriceCodec: ColumnAs<FixedPrice, D>,
+{
   fn schema() -> RecordSchema {
-    <Self as Record>::schema()
+    RecordSchema::new(
+      TRADE_TABLE,
+      const {
+        &[
+          ColumnDef::new(COL_ID, ColumnType::U64),
+          ColumnDef::new(COL_EXCHANGE_TS, ColumnType::Timestamp),
+          ColumnDef::new(
+            COL_PRICE,
+            <PriceCodec as ColumnAs<FixedPrice, D>>::COLUMN_TYPE,
+          ),
+          ColumnDef::new(
+            COL_SIZE,
+            <PriceCodec as ColumnAs<FixedPrice, D>>::COLUMN_TYPE,
+          ),
+        ]
+      },
+    )
   }
 
-  fn write_columns<W: ColumnWriter>(&self, writer: &mut W) -> Result<(), W::Error> {
-    <Self as Record>::write_columns(self, writer)
+  fn write_columns<W>(&self, writer: &mut W) -> Result<(), W::Error>
+  where
+    W: ColumnWriter<Dialect = D>,
+  {
+    Same::write_column(&self.trade_id, &COL_ID, writer)?;
+    Same::write_column(&self.exchange_ts, &COL_EXCHANGE_TS, writer)?;
+    PriceCodec::write_column(&self.price, &COL_PRICE, writer)?;
+    PriceCodec::write_column(&self.size, &COL_SIZE, writer)?;
+    Ok(())
   }
 
-  fn read_columns<R: ColumnReader>(reader: &mut R) -> Result<Self, R::Error> {
-    <Self as Record>::read_columns(reader)
+  fn read_columns<R>(reader: &mut R) -> Result<Self, R::Error>
+  where
+    R: ColumnReader<Dialect = D>,
+  {
+    Ok(Self {
+      trade_id: Same::read_column(&COL_ID, reader)?,
+      exchange_ts: Same::read_column(&COL_EXCHANGE_TS, reader)?,
+      price: PriceCodec::read_column(&COL_PRICE, reader)?,
+      size: PriceCodec::read_column(&COL_SIZE, reader)?,
+    })
   }
 }
 
@@ -97,8 +157,8 @@ impl Columnar for Trade {
 struct TradeBatch {
   trade_ids: Vec<u64>,
   exchange_timestamps: Vec<Timestamp>,
-  prices: Vec<i128>,
-  sizes: Vec<i128>,
+  prices: Vec<FixedPrice>,
+  sizes: Vec<FixedPrice>,
 }
 
 impl ColumnBatch for TradeBatch {
@@ -112,8 +172,8 @@ impl ColumnBatch for TradeBatch {
   fn push(&mut self, row: Self::Row) -> Result<(), Self::Error> {
     self.trade_ids.push(row.trade_id);
     self.exchange_timestamps.push(row.exchange_ts);
-    self.prices.push(row.price_mantissa);
-    self.sizes.push(row.size_mantissa);
+    self.prices.push(row.price);
+    self.sizes.push(row.size);
     Ok(())
   }
 
@@ -123,37 +183,64 @@ impl ColumnBatch for TradeBatch {
     self.prices.clear();
     self.sizes.clear();
   }
+}
 
-  fn write_row<W: ColumnWriter>(&self, index: usize, writer: &mut W) -> Result<bool, W::Error> {
+impl<D: dialect::Dialect> ColumnBatchCodec<D> for TradeBatch
+where
+  PriceCodec: ColumnAs<FixedPrice, D>,
+{
+  fn write_row<W>(&self, index: usize, writer: &mut W) -> Result<bool, W::Error>
+  where
+    W: ColumnWriter<Dialect = D>,
+  {
     if index >= self.len() {
       return Ok(false);
     }
-    writer.write_u64(&COL_ID, self.trade_ids[index])?;
-    writer.write_timestamp(&COL_EXCHANGE_TS, self.exchange_timestamps[index])?;
-    writer.write_decimal(&COL_PRICE, self.prices[index], PRICE_SPEC)?;
-    writer.write_decimal(&COL_SIZE, self.sizes[index], PRICE_SPEC)?;
+    Same::write_column(&self.trade_ids[index], &COL_ID, writer)?;
+    Same::write_column(&self.exchange_timestamps[index], &COL_EXCHANGE_TS, writer)?;
+    PriceCodec::write_column(&self.prices[index], &COL_PRICE, writer)?;
+    PriceCodec::write_column(&self.sizes[index], &COL_SIZE, writer)?;
     Ok(true)
   }
 }
 
-#[derive(Default)]
-struct TradeRowWriter {
+struct TradeRowWriter<D> {
   trade_id: Option<u64>,
   exchange_ts: Option<Timestamp>,
-  price: Option<i128>,
-  size: Option<i128>,
+  price_dec: Option<i128>,
+  size_dec: Option<i128>,
+  price_str: Option<String>,
+  size_str: Option<String>,
+  _dialect: PhantomData<D>,
 }
 
-struct TradeRowReader {
+impl<D> Default for TradeRowWriter<D> {
+  fn default() -> Self {
+    Self {
+      trade_id: None,
+      exchange_ts: None,
+      price_dec: None,
+      size_dec: None,
+      price_str: None,
+      size_str: None,
+      _dialect: PhantomData,
+    }
+  }
+}
+
+struct TradeRowReader<D> {
   trade_id: Option<u64>,
   exchange_ts: Option<Timestamp>,
-  price: Option<i128>,
-  size: Option<i128>,
+  price_dec: Option<i128>,
+  size_dec: Option<i128>,
+  price_str: Option<String>,
+  size_str: Option<String>,
+  _dialect: PhantomData<D>,
 }
 
-impl ColumnWriter for TradeRowWriter {
-  type Dialect = dialect::DuckDb;
-  type Output = TradeRowReader;
+impl<D: dialect::Dialect> ColumnWriter for TradeRowWriter<D> {
+  type Dialect = D;
+  type Output = TradeRowReader<D>;
   type Error = &'static str;
 
   fn invalid_value(_: &ColumnName, reason: &'static str) -> Self::Error {
@@ -206,8 +293,18 @@ impl ColumnWriter for TradeRowWriter {
   fn write_f64(&mut self, _: &ColumnName, _: f64) -> Result<(), Self::Error> {
     Err("unsupported")
   }
-  fn write_str(&mut self, _: &ColumnName, _: &str) -> Result<(), Self::Error> {
-    Err("unsupported")
+  fn write_str(&mut self, name: &ColumnName, value: &str) -> Result<(), Self::Error> {
+    match name.as_str() {
+      "price" => {
+        self.price_str = Some(String::from(value));
+        Ok(())
+      }
+      "size" => {
+        self.size_str = Some(String::from(value));
+        Ok(())
+      }
+      _ => Err("unknown str column"),
+    }
   }
   fn write_bytes(&mut self, _: &ColumnName, _: &[u8]) -> Result<(), Self::Error> {
     Err("unsupported")
@@ -237,27 +334,28 @@ impl ColumnWriter for TradeRowWriter {
     }
     match name.as_str() {
       "price" => {
-        self.price = Some(mantissa);
+        self.price_dec = Some(mantissa);
         Ok(())
       }
       "size" => {
-        self.size = Some(mantissa);
+        self.size_dec = Some(mantissa);
         Ok(())
       }
       _ => Err("unknown decimal column"),
     }
   }
   fn finish(self) -> Result<Self::Output, Self::Error> {
-    if self.trade_id.is_some()
-      && self.exchange_ts.is_some()
-      && self.price.is_some()
-      && self.size.is_some()
-    {
+    let has_price = self.price_dec.is_some() || self.price_str.is_some();
+    let has_size = self.size_dec.is_some() || self.size_str.is_some();
+    if self.trade_id.is_some() && self.exchange_ts.is_some() && has_price && has_size {
       Ok(TradeRowReader {
         trade_id: self.trade_id,
         exchange_ts: self.exchange_ts,
-        price: self.price,
-        size: self.size,
+        price_dec: self.price_dec,
+        size_dec: self.size_dec,
+        price_str: self.price_str,
+        size_str: self.size_str,
+        _dialect: PhantomData,
       })
     } else {
       Err("incomplete trade row")
@@ -265,8 +363,8 @@ impl ColumnWriter for TradeRowWriter {
   }
 }
 
-impl ColumnReader for TradeRowReader {
-  type Dialect = dialect::DuckDb;
+impl<D: dialect::Dialect> ColumnReader for TradeRowReader<D> {
+  type Dialect = D;
   type Error = &'static str;
 
   fn invalid_value(_: &ColumnName, reason: &'static str) -> Self::Error {
@@ -318,11 +416,16 @@ impl ColumnReader for TradeRowReader {
   fn read_f64(&mut self, _: &ColumnName) -> Result<f64, Self::Error> {
     Err("unsupported")
   }
-  fn read_str<T, F>(&mut self, _: &ColumnName, _: F) -> Result<T, Self::Error>
+  fn read_str<T, F>(&mut self, name: &ColumnName, visit: F) -> Result<T, Self::Error>
   where
     F: FnOnce(&str) -> Result<T, Self::Error>,
   {
-    Err("unsupported")
+    let s = match name.as_str() {
+      "price" => self.price_str.take().ok_or("missing price str")?,
+      "size" => self.size_str.take().ok_or("missing size str")?,
+      _ => return Err("unknown str column"),
+    };
+    visit(&s)
   }
   fn read_bytes<T, F>(&mut self, _: &ColumnName, _: F) -> Result<T, Self::Error>
   where
@@ -348,16 +451,18 @@ impl ColumnReader for TradeRowReader {
       return Err("decimal spec mismatch");
     }
     match name.as_str() {
-      "price" => self.price.take().ok_or("missing price"),
-      "size" => self.size.take().ok_or("missing size"),
+      "price" => self.price_dec.take().ok_or("missing price"),
+      "size" => self.size_dec.take().ok_or("missing size"),
       _ => Err("unknown decimal column"),
     }
   }
   fn finish(self) -> Result<(), Self::Error> {
     if self.trade_id.is_none()
       && self.exchange_ts.is_none()
-      && self.price.is_none()
-      && self.size.is_none()
+      && self.price_dec.is_none()
+      && self.size_dec.is_none()
+      && self.price_str.is_none()
+      && self.size_str.is_none()
     {
       Ok(())
     } else {
@@ -366,8 +471,10 @@ impl ColumnReader for TradeRowReader {
   }
 }
 
-fn roundtrip_oltp<R: Record>(record: &R) -> Result<R, &'static str> {
-  let mut writer = TradeRowWriter::default();
+fn roundtrip_oltp<D: dialect::Dialect, R: Record + RowCodec<D>>(
+  record: &R,
+) -> Result<R, &'static str> {
+  let mut writer = TradeRowWriter::<D>::default();
   record.write_columns(&mut writer)?;
   let mut reader = writer.finish()?;
   let decoded = R::read_columns(&mut reader)?;
@@ -375,10 +482,15 @@ fn roundtrip_oltp<R: Record>(record: &R) -> Result<R, &'static str> {
   Ok(decoded)
 }
 
-fn roundtrip_olap_batch<B: ColumnBatch>(batch: &B) -> Result<Vec<B::Row>, &'static str> {
+fn roundtrip_olap_batch<D, B>(batch: &B) -> Result<Vec<B::Row>, &'static str>
+where
+  D: dialect::Dialect,
+  B: ColumnBatchCodec<D>,
+  B::Row: RowCodec<D>,
+{
   let mut out = Vec::with_capacity(batch.len());
   for idx in 0..batch.len() {
-    let mut writer = TradeRowWriter::default();
+    let mut writer = TradeRowWriter::<D>::default();
     assert!(batch.write_row(idx, &mut writer)?);
     let mut reader = writer.finish()?;
     out.push(B::Row::read_columns(&mut reader)?);
@@ -388,33 +500,52 @@ fn roundtrip_olap_batch<B: ColumnBatch>(batch: &B) -> Result<Vec<B::Row>, &'stat
 }
 
 #[test]
-fn dual_model_trade_works_in_both_oltp_and_olap_paths() {
+fn dual_model_trade_works_across_multiple_dialects_and_schemas() {
   let ts1 = Timestamp::from_millisecond(1_700_000_000_000).unwrap();
   let ts2 = Timestamp::from_millisecond(1_700_000_000_250).unwrap();
 
   let t1 = Trade {
     trade_id: 1001,
     exchange_ts: ts1,
-    price_mantissa: 65_000_000_000_000_000_000_000,
-    size_mantissa: 500_000_000_000_000_000,
+    price: FixedPrice(65_000_000_000_000_000_000_000),
+    size: FixedPrice(500_000_000_000_000_000),
   };
   let t2 = Trade {
     trade_id: 1002,
     exchange_ts: ts2,
-    price_mantissa: 65_010_000_000_000_000_000_000,
-    size_mantissa: 1_250_000_000_000_000_000,
+    price: FixedPrice(65_010_000_000_000_000_000_000),
+    size: FixedPrice(1_250_000_000_000_000_000),
   };
 
-  assert_eq!(<Trade as Record>::schema(), <Trade as Columnar>::schema());
+  let parquet_schema = <Trade as RowCodec<dialect::Parquet>>::schema();
+  let sqlite_schema = <Trade as RowCodec<dialect::Sqlite>>::schema();
+  assert_eq!(parquet_schema.table(), "trades");
+  assert_eq!(
+    parquet_schema.column("price").unwrap().column_type(),
+    ColumnType::Decimal(PRICE_SPEC)
+  );
+  assert_eq!(
+    sqlite_schema.column("price").unwrap().column_type(),
+    ColumnType::Utf8
+  );
+
   assert_eq!(t1.event_time(), ts1);
   let id_cow: IdCow<'_, Trade> = cower::Cow::borrowed(t1.id());
   assert_eq!(id_cow.into_owned(), 1001);
 
-  assert_eq!(roundtrip_oltp(&t1).unwrap(), t1);
+  assert_eq!(roundtrip_oltp::<dialect::Parquet, _>(&t1).unwrap(), t1);
+  assert_eq!(roundtrip_oltp::<dialect::Sqlite, _>(&t1).unwrap(), t1);
 
   let mut batch = TradeBatch::default();
   batch.extend_rows([t1, t2]).unwrap();
-  assert_eq!(roundtrip_olap_batch(&batch).unwrap(), vec![t1, t2]);
+  assert_eq!(
+    roundtrip_olap_batch::<dialect::Parquet, _>(&batch).unwrap(),
+    vec![t1, t2]
+  );
+  assert_eq!(
+    roundtrip_olap_batch::<dialect::Sqlite, _>(&batch).unwrap(),
+    vec![t1, t2]
+  );
   batch.clear();
   assert!(batch.is_empty());
 }
@@ -578,7 +709,19 @@ fn async_market_source_public_api() {
   };
   use tidesift_proto::AsyncMarketSource;
 
-  struct SingleAsync(Option<u64>);
+  struct SingleAsync {
+    value: Option<u64>,
+    eof: bool,
+  }
+
+  impl SingleAsync {
+    fn new(value: u64) -> Self {
+      Self {
+        value: Some(value),
+        eof: false,
+      }
+    }
+  }
 
   impl AsyncMarketSource for SingleAsync {
     type Checkpoint = u64;
@@ -591,20 +734,38 @@ fn async_market_source_public_api() {
     }
 
     fn seek(&mut self, _: Option<&u64>) -> impl Future<Output = Result<(), Self::Error>> {
+      self.eof = false;
       ready(Ok(()))
     }
 
-    async fn next_item(&mut self) -> NextItem<u64, u64, Self::Error> {
-      let item = self
-        .0
-        .take()
-        .map(|v| SourceItem::Event(EventEnvelope::new(None, Timestamp::UNIX_EPOCH, v, v)));
-      Ok(item)
+    fn poll_next_item(&mut self, _cx: &mut Context<'_>) -> Poll<NextItem<u64, u64, Self::Error>> {
+      assert!(!self.eof, "polled after EOF");
+      match self.value.take() {
+        Some(v) => Poll::Ready(Ok(Some(SourceItem::Event(EventEnvelope::new(
+          None,
+          Timestamp::UNIX_EPOCH,
+          v,
+          v,
+        ))))),
+        None => {
+          self.eof = true;
+          Poll::Ready(Ok(None))
+        }
+      }
     }
   }
 
-  let mut composite = CompositeSource::new(SingleAsync(Some(1)), SingleAsync(Some(2)));
+  let mut single = SingleAsync::new(99);
   let mut cx = Context::from_waker(Waker::noop());
+  {
+    let mut fut = pin!(single.next_item());
+    match fut.as_mut().poll(&mut cx) {
+      Poll::Ready(Ok(Some(SourceItem::Event(env)))) => assert_eq!(*env.payload(), 99),
+      _ => panic!("expected ready event from default RPITIT next_item"),
+    }
+  }
+
+  let mut composite = CompositeSource::new(SingleAsync::new(1), SingleAsync::new(2));
 
   let first = {
     let mut fut = pin!(composite.next_item_async());
@@ -629,4 +790,15 @@ fn async_market_source_public_api() {
     *second.into_right().unwrap().into_event().unwrap().payload(),
     2
   );
+
+  let end = {
+    let mut fut = pin!(composite.next_item_async());
+    match fut.as_mut().poll(&mut cx) {
+      Poll::Ready(res) => res.unwrap(),
+      Poll::Pending => panic!("both finished branches must yield Ok(None)"),
+    }
+  };
+  assert!(end.is_none());
+  assert!(composite.is_left_eof());
+  assert!(composite.is_right_eof());
 }

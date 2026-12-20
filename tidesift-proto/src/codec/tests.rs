@@ -223,6 +223,7 @@ impl<D: Dialect> ColumnWriter for MockWriter<D> {
 
 struct MockReader<D> {
   cells: BTreeMap<String, MockCell>,
+  null_probes: usize,
   _dialect: PhantomData<D>,
 }
 
@@ -230,8 +231,13 @@ impl<D: Dialect> MockReader<D> {
   fn new(cells: BTreeMap<String, MockCell>) -> Self {
     Self {
       cells,
+      null_probes: 0,
       _dialect: PhantomData,
     }
+  }
+
+  fn null_probes(&self) -> usize {
+    self.null_probes
   }
 
   fn take(&mut self, name: &ColumnName) -> Result<MockCell, MockCodecError> {
@@ -251,6 +257,7 @@ impl<D: Dialect> ColumnReader for MockReader<D> {
   }
 
   fn read_is_null(&mut self, name: &ColumnName) -> Result<bool, Self::Error> {
+    self.null_probes += 1;
     match self.cells.get(name.as_str()) {
       Some(MockCell::Null) => {
         self.cells.remove(name.as_str());
@@ -414,6 +421,8 @@ struct FixedPrice(i128);
 
 struct PriceCodec;
 
+impl NonNullColumnAs for PriceCodec {}
+
 const PRICE_SPEC: DecimalSpec = DecimalSpec::new(38, 18);
 
 impl ColumnAs<FixedPrice, dialect::Parquet> for PriceCodec {
@@ -547,7 +556,7 @@ fn column_as_specializes_encoding_per_dialect_and_validates_fixed_bytes() {
     <PriceCodec as ColumnAs<FixedPrice, dialect::Parquet>>::COLUMN_TYPE,
     ColumnType::Decimal(PRICE_SPEC)
   );
-  let mut pq_writer = MockWriter::<dialect::Parquet>::new(3);
+  let mut pq_writer = MockWriter::<dialect::Parquet>::new(5);
   PriceCodec::write_column(&FixedPrice(123_456), &price_col, &mut pq_writer).unwrap();
   Same::write_column(&[7u8; 4], &hash_col, &mut pq_writer).unwrap();
   <Option<Same> as ColumnAs<Option<u32>, dialect::Parquet>>::write_column(
@@ -556,11 +565,26 @@ fn column_as_specializes_encoding_per_dialect_and_validates_fixed_bytes() {
     &mut pq_writer,
   )
   .unwrap();
+  let opt_price_some = ColumnName::new("opt_price_some");
+  let opt_price_none = ColumnName::new("opt_price_none");
+  <Option<PriceCodec> as ColumnAs<Option<FixedPrice>, dialect::Parquet>>::write_column(
+    &Some(FixedPrice(55)),
+    &opt_price_some,
+    &mut pq_writer,
+  )
+  .unwrap();
+  <Option<PriceCodec> as ColumnAs<Option<FixedPrice>, dialect::Parquet>>::write_column(
+    &None,
+    &opt_price_none,
+    &mut pq_writer,
+  )
+  .unwrap();
   let pq_row = pq_writer.finish().unwrap();
   assert_eq!(
     pq_row.get("price"),
     Some(&MockCell::Decimal(123_456, PRICE_SPEC))
   );
+  assert_eq!(pq_row.get("opt_price_none"), Some(&MockCell::Null));
 
   let mut pq_reader = MockReader::<dialect::Parquet>::new(pq_row);
   assert_eq!(
@@ -579,6 +603,24 @@ fn column_as_specializes_encoding_per_dialect_and_validates_fixed_bytes() {
     .unwrap(),
     Some(99)
   );
+  assert_eq!(
+    <Option<PriceCodec> as ColumnAs<Option<FixedPrice>, dialect::Parquet>>::read_column(
+      &opt_price_some,
+      &mut pq_reader,
+    )
+    .unwrap(),
+    Some(FixedPrice(55))
+  );
+  assert_eq!(
+    <Option<PriceCodec> as ColumnAs<Option<FixedPrice>, dialect::Parquet>>::read_column(
+      &opt_price_none,
+      &mut pq_reader,
+    )
+    .unwrap(),
+    None
+  );
+  // Each nullable column must probe `read_is_null` strictly once.
+  assert_eq!(pq_reader.null_probes(), 3);
   pq_reader.finish().unwrap();
 
   // SQLite encodes FixedPrice as UTF-8 text.
@@ -608,6 +650,125 @@ fn column_as_specializes_encoding_per_dialect_and_validates_fixed_bytes() {
     <Same as ColumnAs<[u8; 4], dialect::Memory>>::read_column(&hash_col, &mut bad_reader),
     Err(MockCodecError::InvalidValue(_, _))
   ));
+}
+
+#[test]
+fn row_codec_selects_dialect_schema_and_adapters() {
+  const QUOTE_TABLE: TableName = TableName::new("quotes");
+  const COL_SEQ: ColumnName = ColumnName::new("seq");
+  const COL_BID: ColumnName = ColumnName::new("bid");
+  const COL_ASK: ColumnName = ColumnName::new("ask");
+
+  #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+  struct QuoteRow {
+    seq: u64,
+    bid: FixedPrice,
+    ask: Option<FixedPrice>,
+  }
+
+  impl<D: Dialect> RowCodec<D> for QuoteRow
+  where
+    PriceCodec: ColumnAs<FixedPrice, D>,
+  {
+    fn schema() -> RecordSchema {
+      RecordSchema::new(
+        QUOTE_TABLE,
+        const {
+          &[
+            ColumnDef::new(COL_SEQ, ColumnType::U64),
+            ColumnDef::new(
+              COL_BID,
+              <PriceCodec as ColumnAs<FixedPrice, D>>::COLUMN_TYPE,
+            ),
+            ColumnDef::new(
+              COL_ASK,
+              <PriceCodec as ColumnAs<FixedPrice, D>>::COLUMN_TYPE,
+            )
+            .with_nullable(true),
+          ]
+        },
+      )
+    }
+
+    fn write_columns<W>(&self, writer: &mut W) -> Result<(), W::Error>
+    where
+      W: ColumnWriter<Dialect = D>,
+    {
+      Same::write_column(&self.seq, &COL_SEQ, writer)?;
+      PriceCodec::write_column(&self.bid, &COL_BID, writer)?;
+      <Option<PriceCodec> as ColumnAs<Option<FixedPrice>, D>>::write_column(
+        &self.ask, &COL_ASK, writer,
+      )?;
+      Ok(())
+    }
+
+    fn read_columns<R>(reader: &mut R) -> Result<Self, R::Error>
+    where
+      R: ColumnReader<Dialect = D>,
+    {
+      Ok(Self {
+        seq: Same::read_column(&COL_SEQ, reader)?,
+        bid: PriceCodec::read_column(&COL_BID, reader)?,
+        ask: <Option<PriceCodec> as ColumnAs<Option<FixedPrice>, D>>::read_column(
+          &COL_ASK, reader,
+        )?,
+      })
+    }
+  }
+
+  let pq_schema = <QuoteRow as RowCodec<dialect::Parquet>>::schema();
+  let sq_schema = <QuoteRow as RowCodec<dialect::Sqlite>>::schema();
+  assert_eq!(pq_schema.table(), "quotes");
+  assert_eq!(
+    pq_schema.column("bid").unwrap().column_type(),
+    ColumnType::Decimal(PRICE_SPEC)
+  );
+  assert!(pq_schema.column("ask").unwrap().is_nullable());
+  assert_eq!(
+    sq_schema.column("bid").unwrap().column_type(),
+    ColumnType::Utf8
+  );
+
+  let quote = QuoteRow {
+    seq: 42,
+    bid: FixedPrice(10_500),
+    ask: None,
+  };
+
+  let mut pq_writer = MockWriter::<dialect::Parquet>::new(3);
+  quote.write_columns(&mut pq_writer).unwrap();
+  let pq_cells = pq_writer.finish().unwrap();
+  assert_eq!(
+    pq_cells.get("bid"),
+    Some(&MockCell::Decimal(10_500, PRICE_SPEC))
+  );
+  assert_eq!(pq_cells.get("ask"), Some(&MockCell::Null));
+  let mut pq_reader = MockReader::<dialect::Parquet>::new(pq_cells);
+  assert_eq!(QuoteRow::read_columns(&mut pq_reader).unwrap(), quote);
+  pq_reader.finish().unwrap();
+
+  let quote_with_ask = QuoteRow {
+    seq: 43,
+    bid: FixedPrice(10_500),
+    ask: Some(FixedPrice(10_600)),
+  };
+  let mut sq_writer = MockWriter::<dialect::Sqlite>::new(3);
+  quote_with_ask.write_columns(&mut sq_writer).unwrap();
+  let sq_cells = sq_writer.finish().unwrap();
+  assert_eq!(
+    sq_cells.get("bid"),
+    Some(&MockCell::Str(String::from("10500")))
+  );
+  assert_eq!(
+    sq_cells.get("ask"),
+    Some(&MockCell::Str(String::from("10600")))
+  );
+  let mut sq_reader = MockReader::<dialect::Sqlite>::new(sq_cells);
+  assert_eq!(
+    QuoteRow::read_columns(&mut sq_reader).unwrap(),
+    quote_with_ask
+  );
+  sq_reader.finish().unwrap();
 }
 
 #[test]

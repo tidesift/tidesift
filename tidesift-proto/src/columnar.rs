@@ -1,7 +1,7 @@
 //! OLAP column-oriented [`Columnar`] contract and Structure-of-Arrays [`ColumnBatch`] carrier.
 
 use crate::{
-  codec::{ColumnReader, ColumnWriter, RecordSchema},
+  codec::{ColumnWriter, dialect},
   name::TableName,
 };
 
@@ -10,40 +10,20 @@ use crate::{
 /// Unlike [`Record`](crate::Record), `Columnar` intentionally does **not** require
 /// [`Identifiable`](crate::Identifiable): append-only market observations such as raw trades, L2
 /// book deltas, or funding snapshots need not have a unique primary key. A single Rust struct may
-/// implement both [`Record`](crate::Record) and `Columnar` simultaneously.
+/// implement both [`Record`](crate::Record) and `Columnar` simultaneously, sharing its
+/// dialect-aware [`RowCodec`](crate::RowCodec) implementation(s).
 ///
 /// No `Identifiable`, `Send`, `Sync`, `Debug`, or `'static` bounds are imposed by this trait.
 pub trait Columnar: Sized {
   /// Durable table or dataset identifier for this columnar model.
   const TABLE: TableName;
-
-  /// Returns the durable column schema for this columnar model.
-  fn schema() -> RecordSchema;
-
-  /// Encodes all fields of this row into `writer`.
-  ///
-  /// The caller (storage backend) owns calling [`ColumnWriter::finish`] to verify completeness.
-  ///
-  /// # Errors
-  ///
-  /// Returns `W::Error` if writing any column fails.
-  fn write_columns<W: ColumnWriter>(&self, writer: &mut W) -> Result<(), W::Error>;
-
-  /// Decodes a row from `reader`.
-  ///
-  /// The caller (storage backend) owns calling [`ColumnReader::finish`] to verify completeness.
-  ///
-  /// # Errors
-  ///
-  /// Returns `R::Error` if reading or validating any column fails.
-  fn read_columns<R: ColumnReader>(reader: &mut R) -> Result<Self, R::Error>;
 }
 
 /// Structure-of-Arrays (SoA) batch carrier for a [`Columnar`] row type.
 ///
 /// Implementations store each column contiguously—using growable vectors in heap-enabled
 /// pipelines or pre-allocated fixed arrays in zero-allocation `#![no_std]` engines—without tying
-/// [`Columnar`] types to a single batch representation.
+/// [`Columnar`] types to a single batch representation or storage dialect.
 pub trait ColumnBatch {
   /// Logical row type represented by this columnar batch.
   type Row: Columnar;
@@ -85,7 +65,13 @@ pub trait ColumnBatch {
 
   /// Removes all rows from the batch while retaining any pre-allocated column buffers.
   fn clear(&mut self);
+}
 
+/// Dialect-aware row encoder for a [`ColumnBatch`].
+///
+/// Parameterizing on `D: dialect::Dialect` lets a SoA batch encode columns with dialect-specific
+/// [`ColumnAs`](crate::ColumnAs) adapters while keeping [`ColumnBatch`] itself dialect-agnostic.
+pub trait ColumnBatchCodec<D: dialect::Dialect>: ColumnBatch {
   /// Encodes the row at `index` into `writer`.
   ///
   /// Returns `Ok(false)` when `index >= self.len()`, or `Ok(true)` after writing every column of
@@ -94,7 +80,9 @@ pub trait ColumnBatch {
   /// # Errors
   ///
   /// Returns `W::Error` if writing any column fails.
-  fn write_row<W: ColumnWriter>(&self, index: usize, writer: &mut W) -> Result<bool, W::Error>;
+  fn write_row<W>(&self, index: usize, writer: &mut W) -> Result<bool, W::Error>
+  where
+    W: ColumnWriter<Dialect = D>;
 }
 
 #[cfg(test)]

@@ -2,7 +2,9 @@ use core::cell::Cell;
 
 use super::*;
 use crate::{
-  codec::{ColumnDef, ColumnType, DecimalSpec, dialect},
+  codec::{
+    ColumnDef, ColumnReader, ColumnType, ColumnWriter, DecimalSpec, RecordSchema, RowCodec, dialect,
+  },
   id::ClonePolicy,
   name::ColumnName,
   time::civil,
@@ -65,19 +67,27 @@ const POSITION_COLS: &[ColumnDef] = &[
 
 impl Record for PositionSnapshot {
   const TABLE: TableName = TableName::new("positions");
+}
 
+impl<D: dialect::Dialect> RowCodec<D> for PositionSnapshot {
   fn schema() -> RecordSchema {
     RecordSchema::new(Self::TABLE, POSITION_COLS)
   }
 
-  fn write_columns<W: ColumnWriter>(&self, writer: &mut W) -> Result<(), W::Error> {
+  fn write_columns<W>(&self, writer: &mut W) -> Result<(), W::Error>
+  where
+    W: ColumnWriter<Dialect = D>,
+  {
     writer.write_u64(&COL_ACCOUNT_ID, self.account_id)?;
     writer.write_i64(&COL_SIZE_LOT, self.size_lot)?;
     writer.write_timestamp(&COL_UPDATED_AT, self.updated_at)?;
     Ok(())
   }
 
-  fn read_columns<R: ColumnReader>(reader: &mut R) -> Result<Self, R::Error> {
+  fn read_columns<R>(reader: &mut R) -> Result<Self, R::Error>
+  where
+    R: ColumnReader<Dialect = D>,
+  {
     let account_id = reader.read_u64(&COL_ACCOUNT_ID)?;
     let size_lot = reader.read_i64(&COL_SIZE_LOT)?;
     let updated_at = reader.read_timestamp(&COL_UPDATED_AT)?;
@@ -302,7 +312,12 @@ fn record_roundtrip_and_timestamped() {
   };
 
   assert_eq!(PositionSnapshot::TABLE, "positions");
-  assert_eq!(PositionSnapshot::schema().columns().len(), 3);
+  assert_eq!(
+    <PositionSnapshot as RowCodec<dialect::Memory>>::schema()
+      .columns()
+      .len(),
+    3
+  );
   assert_eq!(*original.id(), 77);
   assert_eq!(original.event_time(), ts);
 

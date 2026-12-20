@@ -218,26 +218,34 @@ mod async_tests {
 
   use super::*;
 
-  struct DelayedAsyncSource<C, E> {
+  struct StrictAsyncSource<C, E> {
     pending_polls_per_item: usize,
+    remaining_pending: usize,
     items: VecDeque<Result<SourceItem<C, E>, &'static str>>,
+    eof_reached: bool,
+    poll_count: usize,
     last_seek: Option<C>,
+    fail_next_seek: bool,
   }
 
-  impl<C, E> DelayedAsyncSource<C, E> {
+  impl<C, E> StrictAsyncSource<C, E> {
     fn new(
       pending_polls_per_item: usize,
       items: impl IntoIterator<Item = Result<SourceItem<C, E>, &'static str>>,
     ) -> Self {
       Self {
         pending_polls_per_item,
+        remaining_pending: pending_polls_per_item,
         items: items.into_iter().collect(),
+        eof_reached: false,
+        poll_count: 0,
         last_seek: None,
+        fail_next_seek: false,
       }
     }
   }
 
-  impl<C: Checkpoint, E> AsyncMarketSource for DelayedAsyncSource<C, E> {
+  impl<C: Checkpoint, E> AsyncMarketSource for StrictAsyncSource<C, E> {
     type Checkpoint = C;
     type Event = E;
     type Filter = &'static str;
@@ -254,23 +262,33 @@ mod async_tests {
       &mut self,
       checkpoint: Option<&Self::Checkpoint>,
     ) -> impl Future<Output = Result<(), Self::Error>> {
+      if self.fail_next_seek {
+        self.fail_next_seek = false;
+        return core::future::ready(Err("seek failed"));
+      }
       self.last_seek = checkpoint.cloned();
+      self.eof_reached = false;
+      self.remaining_pending = self.pending_polls_per_item;
       core::future::ready(Ok(()))
     }
 
-    fn next_item(&mut self) -> impl Future<Output = NextItem<C, E, Self::Error>> {
-      let mut remaining_pending = self.pending_polls_per_item;
-      core::future::poll_fn(move |_cx| {
-        if remaining_pending > 0 {
-          remaining_pending -= 1;
-          return Poll::Pending;
+    fn poll_next_item(&mut self, cx: &mut Context<'_>) -> Poll<NextItem<C, E, Self::Error>> {
+      assert!(!self.eof_reached, "StrictAsyncSource polled after EOF");
+      self.poll_count += 1;
+      if self.remaining_pending > 0 {
+        self.remaining_pending -= 1;
+        cx.waker().wake_by_ref();
+        return Poll::Pending;
+      }
+      self.remaining_pending = self.pending_polls_per_item;
+      match self.items.pop_front() {
+        Some(Ok(item)) => Poll::Ready(Ok(Some(item))),
+        Some(Err(err)) => Poll::Ready(Err(err)),
+        None => {
+          self.eof_reached = true;
+          Poll::Ready(Ok(None))
         }
-        match self.items.pop_front() {
-          Some(Ok(item)) => Poll::Ready(Ok(Some(item))),
-          Some(Err(err)) => Poll::Ready(Err(err)),
-          None => Poll::Ready(Ok(None)),
-        }
-      })
+      }
     }
   }
 
@@ -285,9 +303,9 @@ mod async_tests {
   }
 
   #[test]
-  fn async_composite_does_not_stall_ready_venue_behind_pending_sibling() {
+  fn async_composite_preserves_pending_progress_without_starving_slow_branch() {
     let ts = Timestamp::UNIX_EPOCH;
-    let slow_left = DelayedAsyncSource::new(
+    let slow_left = StrictAsyncSource::new(
       2,
       [Ok(SourceItem::Event(EventEnvelope::new(
         Some(ts),
@@ -296,44 +314,166 @@ mod async_tests {
         "slow",
       )))],
     );
-    let fast_right = DelayedAsyncSource::new(
+    let busy_right = StrictAsyncSource::new(
       0,
-      [Ok(SourceItem::Event(EventEnvelope::new(
-        Some(ts),
-        ts,
-        20u32,
-        "fast",
-      )))],
+      [(0u32, "r0"), (1, "r1"), (2, "r2"), (3, "r3")]
+        .into_iter()
+        .map(|(cp, s)| Ok(SourceItem::Event(EventEnvelope::new(Some(ts), ts, cp, s)))),
     );
 
-    let mut composite = CompositeSource::new(slow_left, fast_right);
+    let mut composite = CompositeSource::new(slow_left, busy_right);
     drive(composite.seek_both_async(Some(&1u64), Some(&2u32))).unwrap();
     assert_eq!(composite.left().last_seek, Some(1u64));
     assert_eq!(composite.right().last_seek, Some(2u32));
 
-    // Even though left has initial priority, it returns Pending on the first poll so fast_right
-    // resolves immediately on the very first poll!
+    // Poll 1: slow_left returns Pending (remaining 2 -> 1), busy_right resolves immediately.
+    let mut cx = Context::from_waker(Waker::noop());
     let first = {
       let mut fut = pin!(composite.next_item_async());
-      let mut cx = Context::from_waker(Waker::noop());
       match fut.as_mut().poll(&mut cx) {
         Poll::Ready(res) => res.unwrap().unwrap(),
-        Poll::Pending => panic!("fast_right should resolve on the first poll"),
+        Poll::Pending => panic!("busy_right should resolve on the first poll"),
       }
     };
     assert_eq!(
       *first.into_right().unwrap().into_event().unwrap().payload(),
-      "fast"
+      "r0"
     );
 
-    // Next call drives slow_left to completion while fast_right has ended (`Ok(None)`).
+    // Poll 2: slow_left advances (remaining 1 -> 0), busy_right resolves "r1".
     let second = drive(composite.next_item_async()).unwrap().unwrap();
     assert_eq!(
-      *second.into_left().unwrap().into_event().unwrap().payload(),
+      *second.into_right().unwrap().into_event().unwrap().payload(),
+      "r1"
+    );
+
+    // Poll 3: slow_left retained its progress across sibling items and now resolves ahead of "r2".
+    let third = drive(composite.next_item_async()).unwrap().unwrap();
+    assert_eq!(
+      *third.into_left().unwrap().into_event().unwrap().payload(),
       "slow"
     );
 
+    // Remaining right items drain cleanly, and slow_left reaches EOF without being re-polled.
+    let fourth = drive(composite.next_item_async()).unwrap().unwrap();
+    assert_eq!(
+      *fourth.into_right().unwrap().into_event().unwrap().payload(),
+      "r2"
+    );
+    let fifth = drive(composite.next_item_async()).unwrap().unwrap();
+    assert_eq!(
+      *fifth.into_right().unwrap().into_event().unwrap().payload(),
+      "r3"
+    );
+
+    // Drive slow_left to its terminal EOF (2 pending polls + 1 ready EOF), then right EOF.
     assert!(drive(composite.next_item_async()).unwrap().is_none());
+    assert!(composite.is_left_eof());
+    assert!(composite.is_right_eof());
+    let left_polls = composite.left().poll_count;
+    let right_polls = composite.right().poll_count;
+
+    // Subsequent reads stay fused without touching either finished child.
+    assert!(drive(composite.next_item_async()).unwrap().is_none());
+    assert_eq!(composite.left().poll_count, left_polls);
+    assert_eq!(composite.right().poll_count, right_polls);
+  }
+
+  #[test]
+  fn async_composite_persists_eof_across_cancellation_and_seek() {
+    let ts = Timestamp::UNIX_EPOCH;
+    let empty_left = StrictAsyncSource::<u64, &'static str>::new(0, []);
+    let delayed_right = StrictAsyncSource::new(
+      1,
+      [Ok(SourceItem::Event(EventEnvelope::new(
+        Some(ts),
+        ts,
+        1u32,
+        "r1",
+      )))],
+    );
+
+    let mut composite = CompositeSource::new(empty_left, delayed_right);
+    let mut cx = Context::from_waker(Waker::noop());
+
+    // Poll once so left hits EOF while right is Pending, then cancel (drop) the outer future.
+    {
+      let mut fut = pin!(composite.next_item_async());
+      assert!(matches!(fut.as_mut().poll(&mut cx), Poll::Pending));
+    }
+    assert!(composite.is_left_eof());
+    assert!(!composite.is_right_eof());
+    assert_eq!(composite.left().poll_count, 1);
+
+    // Next read must not re-poll empty_left (which would panic on re-poll after EOF).
+    let item = drive(composite.next_item_async()).unwrap().unwrap();
+    assert_eq!(
+      *item.into_right().unwrap().into_event().unwrap().payload(),
+      "r1"
+    );
+    assert_eq!(composite.left().poll_count, 1);
+
+    assert!(drive(composite.next_item_async()).unwrap().is_none());
+    assert!(composite.is_left_eof());
+    assert!(composite.is_right_eof());
+    assert_eq!(composite.left().poll_count, 1);
+
+    // A failed seek keeps the left branch fused at EOF.
+    composite.left_mut().fail_next_seek = true;
+    assert_eq!(
+      drive(composite.seek_left_async(Some(&9u64))),
+      Err("seek failed")
+    );
+    assert!(composite.is_left_eof());
+    assert!(drive(composite.next_item_async()).unwrap().is_none());
+    assert_eq!(composite.left().poll_count, 1);
+
+    // A successful seek clears left EOF and resumes polling only that branch.
+    composite
+      .left_mut()
+      .items
+      .push_back(Ok(SourceItem::Event(EventEnvelope::new(
+        Some(ts),
+        ts,
+        9u64,
+        "replayed",
+      ))));
+    drive(composite.seek_left_async(Some(&9u64))).unwrap();
+    assert!(!composite.is_left_eof());
+    assert!(composite.is_right_eof());
+
+    let right_polls_before = composite.right().poll_count;
+    let replayed = drive(composite.next_item_async()).unwrap().unwrap();
+    assert_eq!(
+      *replayed
+        .into_left()
+        .unwrap()
+        .into_event()
+        .unwrap()
+        .payload(),
+      "replayed"
+    );
+    assert_eq!(composite.right().poll_count, right_polls_before);
+
+    assert!(drive(composite.next_item_async()).unwrap().is_none());
+    assert!(composite.is_left_eof());
+    assert!(composite.is_right_eof());
+    assert_eq!(composite.right().poll_count, right_polls_before);
+
+    // Explicit reset helpers clear EOF state when callers reposition children via `*_mut()`.
+    composite.reset_left_eof();
+    assert!(!composite.is_left_eof());
+    assert!(composite.is_right_eof());
+    composite.reset_right_eof();
+    assert!(!composite.is_right_eof());
+    composite.left_mut().eof_reached = false;
+    composite.right_mut().eof_reached = false;
+    assert!(drive(composite.next_item_async()).unwrap().is_none());
+    assert!(composite.is_left_eof());
+    assert!(composite.is_right_eof());
+    composite.reset_eof();
+    assert!(!composite.is_left_eof());
+    assert!(!composite.is_right_eof());
   }
 }
 

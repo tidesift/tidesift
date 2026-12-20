@@ -23,10 +23,10 @@ pub mod source;
 pub mod time;
 
 pub use codec::{
-  ColumnAs, ColumnDef, ColumnReader, ColumnType, ColumnWriter, DecimalSpec, RecordSchema, Same,
-  dialect,
+  ColumnAs, ColumnDef, ColumnReader, ColumnType, ColumnWriter, DecimalSpec, NonNullColumnAs,
+  RecordSchema, RowCodec, Same, dialect,
 };
-pub use columnar::{ColumnBatch, Columnar};
+pub use columnar::{ColumnBatch, ColumnBatchCodec, Columnar};
 pub use id::{ClonePolicy, CloneStorage, IdCow, Identifiable};
 pub use name::{ColumnName, FieldName, InvalidByte, InvalidNameError, PipelineName, TableName};
 pub use record::{Record, Timestamped};

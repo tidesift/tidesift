@@ -438,15 +438,29 @@ pub trait AsyncMarketSource {
     checkpoint: Option<&Self::Checkpoint>,
   ) -> impl core::future::Future<Output = Result<(), Self::Error>>;
 
-  /// Asynchronously awaits the next event or continuity signal from this source.
+  /// Polls for the next event or continuity signal, retaining any in-progress async state inside
+  /// `self` across `Poll::Pending` returns.
   ///
-  /// Returns `Ok(None)` when the stream has ended. Implementations composed through
-  /// [`CompositeSource`] must be lazy (do not consume items before the returned future is polled)
-  /// and cancellation-safe (dropping an unresolved future must not lose or corrupt buffered
-  /// events).
+  /// Returns `Poll::Ready(Ok(None))` when the stream has permanently ended (EOF). Callers (such
+  /// as [`CompositeSource`]) must not poll a source again after observing `Ok(None)` unless it
+  /// has been successfully repositioned (for example via [`Self::seek`]) or explicitly
+  /// reactivated.
+  fn poll_next_item(
+    &mut self,
+    cx: &mut core::task::Context<'_>,
+  ) -> core::task::Poll<NextItem<Self::Checkpoint, Self::Event, Self::Error>>;
+
+  /// Asynchronously awaits the next event or continuity signal from this source using native
+  /// RPITIT `impl Future` over [`Self::poll_next_item`] with zero heap allocation.
+  ///
+  /// Implementors should normally retain this default implementation so direct `next_item` calls
+  /// and [`CompositeSource`] polling observe identical behavior.
+  #[inline]
   fn next_item(
     &mut self,
-  ) -> impl core::future::Future<Output = NextItem<Self::Checkpoint, Self::Event, Self::Error>>;
+  ) -> impl core::future::Future<Output = NextItem<Self::Checkpoint, Self::Event, Self::Error>> {
+    core::future::poll_fn(|cx| self.poll_next_item(cx))
+  }
 }
 
 /// Synchronous polling interface unifying single-venue [`MarketSource`]s and nested
@@ -485,13 +499,15 @@ pub trait AsyncSourcePoll {
   /// Error yielded by this source or composite tree.
   type Error;
 
-  /// Asynchronously polls the next item without fabricating cross-venue ordering.
+  /// Polls for the next item without fabricating cross-venue ordering, preserving pending read
+  /// progress inside `self`.
   ///
-  /// Implementations composed through [`CompositeSource`] must be lazy (do not consume items
-  /// before polling) and cancellation-safe.
+  /// Returns `Poll::Ready(Ok(None))` upon terminal EOF. Callers must not poll again after
+  /// terminal EOF unless the source is successfully repositioned or reactivated.
   fn poll_next_item_async(
     &mut self,
-  ) -> impl core::future::Future<Output = Result<Option<Self::Item>, Self::Error>>;
+    cx: &mut core::task::Context<'_>,
+  ) -> core::task::Poll<Result<Option<Self::Item>, Self::Error>>;
 }
 
 #[cfg(feature = "async")]
@@ -503,8 +519,9 @@ impl<S: AsyncMarketSource> AsyncSourcePoll for S {
   #[inline]
   fn poll_next_item_async(
     &mut self,
-  ) -> impl core::future::Future<Output = Result<Option<Self::Item>, Self::Error>> {
-    self.next_item()
+    cx: &mut core::task::Context<'_>,
+  ) -> core::task::Poll<Result<Option<Self::Item>, Self::Error>> {
+    self.poll_next_item(cx)
   }
 }
 
@@ -537,6 +554,10 @@ pub struct CompositeSource<L, R> {
   left: L,
   right: R,
   prefer_left: bool,
+  #[cfg(feature = "async")]
+  left_eof: bool,
+  #[cfg(feature = "async")]
+  right_eof: bool,
 }
 
 impl<L, R> CompositeSource<L, R> {
@@ -547,6 +568,10 @@ impl<L, R> CompositeSource<L, R> {
       left,
       right,
       prefer_left: true,
+      #[cfg(feature = "async")]
+      left_eof: false,
+      #[cfg(feature = "async")]
+      right_eof: false,
     }
   }
 
@@ -570,15 +595,64 @@ impl<L, R> CompositeSource<L, R> {
   }
 
   /// Mutably borrows the left source branch.
+  ///
+  /// In async mode, if the caller repositions a finished child directly through this accessor,
+  /// call `reset_left_eof` so the composite resumes polling that branch.
   #[inline]
   pub const fn left_mut(&mut self) -> &mut L {
     &mut self.left
   }
 
   /// Mutably borrows the right source branch.
+  ///
+  /// In async mode, if the caller repositions a finished child directly through this accessor,
+  /// call `reset_right_eof` so the composite resumes polling that branch.
   #[inline]
   pub const fn right_mut(&mut self) -> &mut R {
     &mut self.right
+  }
+
+  /// Returns `true` if the left branch has reported terminal async EOF and has not been
+  /// repositioned or reactivated.
+  #[cfg(feature = "async")]
+  #[cfg_attr(docsrs, doc(cfg(feature = "async")))]
+  #[inline]
+  pub const fn is_left_eof(&self) -> bool {
+    self.left_eof
+  }
+
+  /// Returns `true` if the right branch has reported terminal async EOF and has not been
+  /// repositioned or reactivated.
+  #[cfg(feature = "async")]
+  #[cfg_attr(docsrs, doc(cfg(feature = "async")))]
+  #[inline]
+  pub const fn is_right_eof(&self) -> bool {
+    self.right_eof
+  }
+
+  /// Reactivates async polling for the left branch after it previously reported terminal EOF.
+  #[cfg(feature = "async")]
+  #[cfg_attr(docsrs, doc(cfg(feature = "async")))]
+  #[inline]
+  pub fn reset_left_eof(&mut self) {
+    self.left_eof = false;
+  }
+
+  /// Reactivates async polling for the right branch after it previously reported terminal EOF.
+  #[cfg(feature = "async")]
+  #[cfg_attr(docsrs, doc(cfg(feature = "async")))]
+  #[inline]
+  pub fn reset_right_eof(&mut self) {
+    self.right_eof = false;
+  }
+
+  /// Reactivates async polling for both branches after terminal EOF.
+  #[cfg(feature = "async")]
+  #[cfg_attr(docsrs, doc(cfg(feature = "async")))]
+  #[inline]
+  pub fn reset_eof(&mut self) {
+    self.left_eof = false;
+    self.right_eof = false;
   }
 
   /// Consumes the composite source and returns `(left, right)`.
@@ -676,28 +750,45 @@ impl<L: MarketSource, R: MarketSource> CompositeSource<L, R> {
 
   /// Seeks the left venue source to its own independent checkpoint.
   ///
+  /// When the `async` feature is enabled, a successful seek also clears any recorded left async
+  /// EOF state.
+  ///
   /// # Errors
   ///
   /// Returns `L::Error` if seeking the left source fails.
   #[inline]
   pub fn seek_left(&mut self, checkpoint: Option<&L::Checkpoint>) -> Result<(), L::Error> {
-    self.left.seek(checkpoint)
+    self.left.seek(checkpoint)?;
+    #[cfg(feature = "async")]
+    {
+      self.left_eof = false;
+    }
+    Ok(())
   }
 
   /// Seeks the right venue source to its own independent checkpoint.
+  ///
+  /// When the `async` feature is enabled, a successful seek also clears any recorded right async
+  /// EOF state.
   ///
   /// # Errors
   ///
   /// Returns `R::Error` if seeking the right source fails.
   #[inline]
   pub fn seek_right(&mut self, checkpoint: Option<&R::Checkpoint>) -> Result<(), R::Error> {
-    self.right.seek(checkpoint)
+    self.right.seek(checkpoint)?;
+    #[cfg(feature = "async")]
+    {
+      self.right_eof = false;
+    }
+    Ok(())
   }
 
   /// Seeks both venue sources using their independent checkpoints.
   ///
   /// Seeks `left` first and then `right`. If `right` fails after `left` succeeded, `left` retains
-  /// its updated position because venue streams are independent.
+  /// its updated position because venue streams are independent. When the `async` feature is
+  /// enabled, each branch's async EOF state is cleared once its own seek succeeds.
   ///
   /// # Errors
   ///
@@ -709,7 +800,15 @@ impl<L: MarketSource, R: MarketSource> CompositeSource<L, R> {
     right: Option<&R::Checkpoint>,
   ) -> Result<(), VenueBranch<L::Error, R::Error>> {
     self.left.seek(left).map_err(VenueBranch::Left)?;
+    #[cfg(feature = "async")]
+    {
+      self.left_eof = false;
+    }
     self.right.seek(right).map_err(VenueBranch::Right)?;
+    #[cfg(feature = "async")]
+    {
+      self.right_eof = false;
+    }
     Ok(())
   }
 }
@@ -722,76 +821,86 @@ impl<L: AsyncSourcePoll, R: AsyncSourcePoll> AsyncSourcePoll for CompositeSource
 
   fn poll_next_item_async(
     &mut self,
-  ) -> impl core::future::Future<Output = Result<Option<Self::Item>, Self::Error>> {
-    use core::{
-      future::{Future, poll_fn},
-      pin::pin,
-      task::Poll,
-    };
+    cx: &mut core::task::Context<'_>,
+  ) -> core::task::Poll<Result<Option<Self::Item>, Self::Error>> {
+    use core::task::Poll;
 
-    async move {
-      let prefer_left = self.prefer_left;
-      let mut left_done = false;
-      let mut right_done = false;
-      let mut left_fut = pin!(self.left.poll_next_item_async());
-      let mut right_fut = pin!(self.right.poll_next_item_async());
+    if self.left_eof && self.right_eof {
+      return Poll::Ready(Ok(None));
+    }
 
-      let result = poll_fn(|cx| {
-        if prefer_left {
-          if !left_done {
-            match left_fut.as_mut().poll(cx) {
-              Poll::Ready(Ok(Some(item))) => return Poll::Ready(Ok(Some(VenueBranch::Left(item)))),
-              Poll::Ready(Err(err)) => return Poll::Ready(Err(VenueBranch::Left(err))),
-              Poll::Ready(Ok(None)) => left_done = true,
-              Poll::Pending => {}
-            }
+    if self.prefer_left {
+      if !self.left_eof {
+        match self.left.poll_next_item_async(cx) {
+          Poll::Ready(Ok(Some(item))) => {
+            self.prefer_left = false;
+            return Poll::Ready(Ok(Some(VenueBranch::Left(item))));
           }
-          if !right_done {
-            match right_fut.as_mut().poll(cx) {
-              Poll::Ready(Ok(Some(item))) => {
-                return Poll::Ready(Ok(Some(VenueBranch::Right(item))));
-              }
-              Poll::Ready(Err(err)) => return Poll::Ready(Err(VenueBranch::Right(err))),
-              Poll::Ready(Ok(None)) => right_done = true,
-              Poll::Pending => {}
-            }
+          Poll::Ready(Err(err)) => {
+            self.prefer_left = false;
+            return Poll::Ready(Err(VenueBranch::Left(err)));
           }
-        } else {
-          if !right_done {
-            match right_fut.as_mut().poll(cx) {
-              Poll::Ready(Ok(Some(item))) => {
-                return Poll::Ready(Ok(Some(VenueBranch::Right(item))));
-              }
-              Poll::Ready(Err(err)) => return Poll::Ready(Err(VenueBranch::Right(err))),
-              Poll::Ready(Ok(None)) => right_done = true,
-              Poll::Pending => {}
-            }
+          Poll::Ready(Ok(None)) => {
+            self.left_eof = true;
           }
-          if !left_done {
-            match left_fut.as_mut().poll(cx) {
-              Poll::Ready(Ok(Some(item))) => return Poll::Ready(Ok(Some(VenueBranch::Left(item)))),
-              Poll::Ready(Err(err)) => return Poll::Ready(Err(VenueBranch::Left(err))),
-              Poll::Ready(Ok(None)) => left_done = true,
-              Poll::Pending => {}
-            }
-          }
+          Poll::Pending => {}
         }
-
-        if left_done && right_done {
-          Poll::Ready(Ok(None))
-        } else {
-          Poll::Pending
-        }
-      })
-      .await;
-
-      match &result {
-        Ok(Some(VenueBranch::Left(_))) | Err(VenueBranch::Left(_)) => self.prefer_left = false,
-        Ok(Some(VenueBranch::Right(_))) | Err(VenueBranch::Right(_)) => self.prefer_left = true,
-        Ok(None) => {}
       }
+      if !self.right_eof {
+        match self.right.poll_next_item_async(cx) {
+          Poll::Ready(Ok(Some(item))) => {
+            self.prefer_left = true;
+            return Poll::Ready(Ok(Some(VenueBranch::Right(item))));
+          }
+          Poll::Ready(Err(err)) => {
+            self.prefer_left = true;
+            return Poll::Ready(Err(VenueBranch::Right(err)));
+          }
+          Poll::Ready(Ok(None)) => {
+            self.right_eof = true;
+          }
+          Poll::Pending => {}
+        }
+      }
+    } else {
+      if !self.right_eof {
+        match self.right.poll_next_item_async(cx) {
+          Poll::Ready(Ok(Some(item))) => {
+            self.prefer_left = true;
+            return Poll::Ready(Ok(Some(VenueBranch::Right(item))));
+          }
+          Poll::Ready(Err(err)) => {
+            self.prefer_left = true;
+            return Poll::Ready(Err(VenueBranch::Right(err)));
+          }
+          Poll::Ready(Ok(None)) => {
+            self.right_eof = true;
+          }
+          Poll::Pending => {}
+        }
+      }
+      if !self.left_eof {
+        match self.left.poll_next_item_async(cx) {
+          Poll::Ready(Ok(Some(item))) => {
+            self.prefer_left = false;
+            return Poll::Ready(Ok(Some(VenueBranch::Left(item))));
+          }
+          Poll::Ready(Err(err)) => {
+            self.prefer_left = false;
+            return Poll::Ready(Err(VenueBranch::Left(err)));
+          }
+          Poll::Ready(Ok(None)) => {
+            self.left_eof = true;
+          }
+          Poll::Pending => {}
+        }
+      }
+    }
 
-      result
+    if self.left_eof && self.right_eof {
+      Poll::Ready(Ok(None))
+    } else {
+      Poll::Pending
     }
   }
 }
@@ -800,14 +909,15 @@ impl<L: AsyncSourcePoll, R: AsyncSourcePoll> AsyncSourcePoll for CompositeSource
 #[cfg_attr(docsrs, doc(cfg(feature = "async")))]
 impl<L: AsyncSourcePoll, R: AsyncSourcePoll> CompositeSource<L, R> {
   /// Asynchronously awaits the next tagged item from either branch using fair round-robin
-  /// priority without blocking one ready venue behind a pending sibling.
+  /// priority, preserving pending child state across sibling items and persisting terminal EOF
+  /// per branch until repositioned or explicitly reactivated.
   #[inline]
   pub fn next_item_async(
     &mut self,
   ) -> impl core::future::Future<
     Output = Result<Option<AsyncCompositeItem<L, R>>, AsyncCompositeError<L, R>>,
   > {
-    <Self as AsyncSourcePoll>::poll_next_item_async(self)
+    core::future::poll_fn(|cx| <Self as AsyncSourcePoll>::poll_next_item_async(self, cx))
   }
 }
 
@@ -815,39 +925,66 @@ impl<L: AsyncSourcePoll, R: AsyncSourcePoll> CompositeSource<L, R> {
 #[cfg_attr(docsrs, doc(cfg(feature = "async")))]
 impl<L: AsyncMarketSource, R: AsyncMarketSource> CompositeSource<L, R> {
   /// Asynchronously configures the filter on the left venue source independently.
+  ///
+  /// # Errors
+  ///
+  /// Returns `L::Error` if configuring the left source fails.
   #[inline]
   pub async fn set_left_filter_async(&mut self, filter: L::Filter) -> Result<(), L::Error> {
     self.left.set_filter(filter).await
   }
 
   /// Asynchronously configures the filter on the right venue source independently.
+  ///
+  /// # Errors
+  ///
+  /// Returns `R::Error` if configuring the right source fails.
   #[inline]
   pub async fn set_right_filter_async(&mut self, filter: R::Filter) -> Result<(), R::Error> {
     self.right.set_filter(filter).await
   }
 
-  /// Asynchronously seeks the left venue source to its own independent checkpoint.
+  /// Asynchronously seeks the left venue source to its own independent checkpoint, clearing any
+  /// recorded left async EOF only if repositioning succeeds.
+  ///
+  /// # Errors
+  ///
+  /// Returns `L::Error` if seeking the left source fails.
   #[inline]
   pub async fn seek_left_async(
     &mut self,
     checkpoint: Option<&L::Checkpoint>,
   ) -> Result<(), L::Error> {
-    self.left.seek(checkpoint).await
+    self.left.seek(checkpoint).await?;
+    self.left_eof = false;
+    Ok(())
   }
 
-  /// Asynchronously seeks the right venue source to its own independent checkpoint.
+  /// Asynchronously seeks the right venue source to its own independent checkpoint, clearing any
+  /// recorded right async EOF only if repositioning succeeds.
+  ///
+  /// # Errors
+  ///
+  /// Returns `R::Error` if seeking the right source fails.
   #[inline]
   pub async fn seek_right_async(
     &mut self,
     checkpoint: Option<&R::Checkpoint>,
   ) -> Result<(), R::Error> {
-    self.right.seek(checkpoint).await
+    self.right.seek(checkpoint).await?;
+    self.right_eof = false;
+    Ok(())
   }
 
-  /// Asynchronously seeks both venue sources using their independent checkpoints.
+  /// Asynchronously seeks both venue sources using their independent checkpoints, clearing each
+  /// branch's async EOF state upon successful repositioning.
   ///
   /// Seeks `left` first and then `right`. If `right` fails after `left` succeeded, `left` retains
-  /// its updated position because venue streams are independent.
+  /// its updated position and reactivated state because venue streams are independent.
+  ///
+  /// # Errors
+  ///
+  /// Returns [`VenueBranch::Left`] or [`VenueBranch::Right`] wrapping the failing venue's error.
   #[inline]
   pub async fn seek_both_async(
     &mut self,
@@ -855,7 +992,9 @@ impl<L: AsyncMarketSource, R: AsyncMarketSource> CompositeSource<L, R> {
     right: Option<&R::Checkpoint>,
   ) -> Result<(), VenueBranch<L::Error, R::Error>> {
     self.left.seek(left).await.map_err(VenueBranch::Left)?;
+    self.left_eof = false;
     self.right.seek(right).await.map_err(VenueBranch::Right)?;
+    self.right_eof = false;
     Ok(())
   }
 }
