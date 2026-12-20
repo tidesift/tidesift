@@ -441,8 +441,9 @@ pub trait AsyncMarketSource {
   /// Asynchronously awaits the next event or continuity signal from this source.
   ///
   /// Returns `Ok(None)` when the stream has ended. Implementations composed through
-  /// [`CompositeSource`] should be cancellation-safe so dropping an unresolved future does not
-  /// lose or corrupt buffered events.
+  /// [`CompositeSource`] must be lazy (do not consume items before the returned future is polled)
+  /// and cancellation-safe (dropping an unresolved future must not lose or corrupt buffered
+  /// events).
   fn next_item(
     &mut self,
   ) -> impl core::future::Future<Output = NextItem<Self::Checkpoint, Self::Event, Self::Error>>;
@@ -486,7 +487,8 @@ pub trait AsyncSourcePoll {
 
   /// Asynchronously polls the next item without fabricating cross-venue ordering.
   ///
-  /// Implementations composed through [`CompositeSource`] should be cancellation-safe.
+  /// Implementations composed through [`CompositeSource`] must be lazy (do not consume items
+  /// before polling) and cancellation-safe.
   fn poll_next_item_async(
     &mut self,
   ) -> impl core::future::Future<Output = Result<Option<Self::Item>, Self::Error>>;

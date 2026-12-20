@@ -639,6 +639,18 @@ fn same_adapter_supports_owned_string_and_bytes() {
 }
 
 #[cfg(feature = "serde")]
+fn from_json<T: serde::de::DeserializeOwned>(input: &str) -> serde_json::Result<T> {
+  #[cfg(miri)]
+  {
+    serde_json::from_reader(input.as_bytes())
+  }
+  #[cfg(not(miri))]
+  {
+    serde_json::from_str(input)
+  }
+}
+
+#[cfg(feature = "serde")]
 #[test]
 fn serde_roundtrips_for_column_types_and_decimal_spec() {
   let types = [
@@ -654,12 +666,12 @@ fn serde_roundtrips_for_column_types_and_decimal_spec() {
   ];
   for ty in types {
     let json = serde_json::to_string(&ty).unwrap();
-    let decoded: ColumnType = serde_json::from_str(&json).unwrap();
+    let decoded: ColumnType = from_json(&json).unwrap();
     assert_eq!(decoded, ty);
   }
 
   // Precision 0 is rejected during deserialization.
-  assert!(serde_json::from_str::<DecimalSpec>("{\"precision\":0,\"scale\":2}").is_err());
+  assert!(from_json::<DecimalSpec>("{\"precision\":0,\"scale\":2}").is_err());
 }
 
 #[cfg(all(feature = "serde", any(feature = "std", feature = "alloc")))]
@@ -671,6 +683,6 @@ fn serde_roundtrip_for_record_schema() {
   ];
   let schema = RecordSchema::new(TableName::new("instruments"), COLS);
   let json = serde_json::to_string(&schema).unwrap();
-  let decoded: RecordSchema = serde_json::from_str(&json).unwrap();
+  let decoded: RecordSchema = from_json(&json).unwrap();
   assert_eq!(decoded, schema);
 }

@@ -146,20 +146,33 @@ fn serde_serialize_works_in_all_tiers() {
 #[cfg(all(feature = "serde", any(feature = "std", feature = "alloc")))]
 #[test]
 fn serde_deserialize_validates_identifiers() {
-  let table: TableName = serde_json::from_str("\"l2_book_deltas\"").unwrap();
+  fn from_json<T: serde::de::DeserializeOwned>(input: &str) -> serde_json::Result<T> {
+    #[cfg(miri)]
+    {
+      // `serde_json::SliceRead` calls `memchr`'s SWAR fallback on non-SIMD targets, which
+      // triggers a known false positive under `-Zmiri-symbolic-alignment-check`.
+      serde_json::from_reader(input.as_bytes())
+    }
+    #[cfg(not(miri))]
+    {
+      serde_json::from_str(input)
+    }
+  }
+
+  let table: TableName = from_json("\"l2_book_deltas\"").unwrap();
   assert_eq!(table, "l2_book_deltas");
 
-  let pipeline: PipelineName = serde_json::from_str("\"hl-l2-v1\"").unwrap();
+  let pipeline: PipelineName = from_json("\"hl-l2-v1\"").unwrap();
   assert_eq!(pipeline, "hl-l2-v1");
 
-  // Escaped string exercises Visitor::visit_string in serde_json.
-  let escaped: ColumnName = serde_json::from_str("\"col\\u005Fname\"").unwrap();
+  // Escaped string exercises owned string decoding in serde_json.
+  let escaped: ColumnName = from_json("\"col\\u005Fname\"").unwrap();
   assert_eq!(escaped, "col_name");
 
-  assert!(serde_json::from_str::<TableName>("\"\"").is_err());
-  assert!(serde_json::from_str::<TableName>("\"1bad\"").is_err());
-  assert!(serde_json::from_str::<TableName>("\"bad-table\"").is_err());
-  assert!(serde_json::from_str::<ColumnName>("\"drop;table\"").is_err());
-  assert!(serde_json::from_str::<FieldName>("\"a.b\"").is_err());
-  assert!(serde_json::from_str::<PipelineName>("\"-bad\"").is_err());
+  assert!(from_json::<TableName>("\"\"").is_err());
+  assert!(from_json::<TableName>("\"1bad\"").is_err());
+  assert!(from_json::<TableName>("\"bad-table\"").is_err());
+  assert!(from_json::<ColumnName>("\"drop;table\"").is_err());
+  assert!(from_json::<FieldName>("\"a.b\"").is_err());
+  assert!(from_json::<PipelineName>("\"-bad\"").is_err());
 }

@@ -545,15 +545,26 @@ fn heap_default_policy_identifiable_integration() {
 #[cfg(feature = "serde")]
 #[test]
 fn serde_core_types_roundtrip_without_requiring_alloc_feature() {
+  fn from_json<T: serde::de::DeserializeOwned>(input: &str) -> serde_json::Result<T> {
+    #[cfg(miri)]
+    {
+      serde_json::from_reader(input.as_bytes())
+    }
+    #[cfg(not(miri))]
+    {
+      serde_json::from_str(input)
+    }
+  }
+
   let ts = Timestamp::from_millisecond(1_700_000_000_500).unwrap();
   let item: SourceItem<u64, u32> = SourceItem::Event(EventEnvelope::new(Some(ts), ts, 5, 100));
   let json = serde_json::to_string(&item).unwrap();
-  let decoded: SourceItem<u64, u32> = serde_json::from_str(&json).unwrap();
+  let decoded: SourceItem<u64, u32> = from_json(&json).unwrap();
   assert_eq!(decoded, item);
 
   let rollback: ContinuityEvent<u64> = ContinuityEvent::Rollback(123);
   let json_rb = serde_json::to_string(&rollback).unwrap();
-  let decoded_rb: ContinuityEvent<u64> = serde_json::from_str(&json_rb).unwrap();
+  let decoded_rb: ContinuityEvent<u64> = from_json(&json_rb).unwrap();
   assert_eq!(decoded_rb, rollback);
 }
 
@@ -584,11 +595,13 @@ fn async_market_source_public_api() {
     }
 
     fn next_item(&mut self) -> impl Future<Output = NextItem<u64, u64, Self::Error>> {
-      let item = self
-        .0
-        .take()
-        .map(|v| SourceItem::Event(EventEnvelope::new(None, Timestamp::UNIX_EPOCH, v, v)));
-      ready(Ok(item))
+      async move {
+        let item = self
+          .0
+          .take()
+          .map(|v| SourceItem::Event(EventEnvelope::new(None, Timestamp::UNIX_EPOCH, v, v)));
+        Ok(item)
+      }
     }
   }
 

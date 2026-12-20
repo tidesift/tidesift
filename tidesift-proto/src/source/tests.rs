@@ -340,6 +340,17 @@ mod async_tests {
 #[cfg(feature = "serde")]
 #[test]
 fn serde_roundtrips_for_continuity_and_source_items() {
+  fn from_json<T: serde::de::DeserializeOwned>(input: &str) -> serde_json::Result<T> {
+    #[cfg(miri)]
+    {
+      serde_json::from_reader(input.as_bytes())
+    }
+    #[cfg(not(miri))]
+    {
+      serde_json::from_str(input)
+    }
+  }
+
   let ts = Timestamp::from_second(1_700_000_000).unwrap();
   let gap = GapInfo::new(GapReason::BufferOverflow)
     .with_from_timestamp(ts)
@@ -355,12 +366,12 @@ fn serde_roundtrips_for_continuity_and_source_items() {
 
   for item in items {
     let json = serde_json::to_string(&item).unwrap();
-    let decoded: SourceItem<u64, i32> = serde_json::from_str(&json).unwrap();
+    let decoded: SourceItem<u64, i32> = from_json(&json).unwrap();
     assert_eq!(decoded, item);
   }
 
   let branch: VenueBranch<u64, i32> = VenueBranch::Right(-5);
   let json = serde_json::to_string(&branch).unwrap();
-  let decoded: VenueBranch<u64, i32> = serde_json::from_str(&json).unwrap();
+  let decoded: VenueBranch<u64, i32> = from_json(&json).unwrap();
   assert_eq!(decoded, branch);
 }

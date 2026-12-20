@@ -56,19 +56,30 @@ fn transformations_and_into_parts() {
 #[cfg(feature = "serde")]
 #[test]
 fn serde_roundtrip_and_missing_optional_exchange_timestamp() {
+  fn from_json<T: serde::de::DeserializeOwned>(input: &str) -> serde_json::Result<T> {
+    #[cfg(miri)]
+    {
+      serde_json::from_reader(input.as_bytes())
+    }
+    #[cfg(not(miri))]
+    {
+      serde_json::from_str(input)
+    }
+  }
+
   let exchange_ts = Timestamp::from_millisecond(1_700_000_000_123).unwrap();
   let received_at = Timestamp::from_millisecond(1_700_000_000_456).unwrap();
   let envelope = EventEnvelope::new(Some(exchange_ts), received_at, 42u64, 99i32);
 
   let json = serde_json::to_string(&envelope).unwrap();
-  let decoded: EventEnvelope<u64, i32> = serde_json::from_str(&json).unwrap();
+  let decoded: EventEnvelope<u64, i32> = from_json(&json).unwrap();
   assert_eq!(decoded, envelope);
 
   // Omitted `exchange_timestamp` decodes as `None`; unknown fields are ignored.
   let without_exchange = std::format!(
     "{{\"received_at\":\"{received_at}\",\"checkpoint\":7,\"payload\":11,\"extra\":true}}"
   );
-  let decoded_none: EventEnvelope<u64, i32> = serde_json::from_str(&without_exchange).unwrap();
+  let decoded_none: EventEnvelope<u64, i32> = from_json(&without_exchange).unwrap();
   assert_eq!(
     decoded_none,
     EventEnvelope::new(None, received_at, 7u64, 11i32)
@@ -78,10 +89,8 @@ fn serde_roundtrip_and_missing_optional_exchange_timestamp() {
   let dup = std::format!(
     "{{\"exchange_timestamp\":null,\"exchange_timestamp\":null,\"received_at\":\"{received_at}\",\"checkpoint\":1,\"payload\":2}}"
   );
-  assert!(serde_json::from_str::<EventEnvelope<u64, i32>>(&dup).is_err());
+  assert!(from_json::<EventEnvelope<u64, i32>>(&dup).is_err());
 
   // Missing required `received_at` is rejected.
-  assert!(
-    serde_json::from_str::<EventEnvelope<u64, i32>>("{\"checkpoint\":1,\"payload\":2}").is_err()
-  );
+  assert!(from_json::<EventEnvelope<u64, i32>>("{\"checkpoint\":1,\"payload\":2}").is_err());
 }
