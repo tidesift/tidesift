@@ -86,10 +86,10 @@ jobs:
           tool: cargo-hack
       # The same two commands as `ci.yml`'s `clippy`, repeated because the files cannot share
       # them. A lint gate that holds in one copy and not the others is the drift a split invites.
-      - name: cargo hack clippy --each-feature --tests
-        run: cargo hack clippy --each-feature --tests --keep-going -- -D warnings
-      - name: cargo clippy --all-features --all-targets
-        run: cargo clippy --all-features --all-targets -- -D warnings
+      - name: cargo hack clippy --workspace --each-feature --tests
+        run: cargo hack clippy --workspace --each-feature --tests --keep-going -- -D warnings
+      - name: cargo clippy --workspace --all-features --all-targets
+        run: cargo clippy --workspace --all-features --all-targets -- -D warnings
 
   build:
     name: build
@@ -118,8 +118,8 @@ jobs:
         uses: taiki-e/install-action@v2
         with:
           tool: cargo-hack
-      - name: cargo hack build --feature-powerset
-        run: cargo hack build --feature-powerset --keep-going
+      - name: cargo hack build --workspace --feature-powerset
+        run: cargo hack build --workspace --feature-powerset --keep-going
 
   test:
     name: test
@@ -148,5 +148,5 @@ jobs:
         uses: taiki-e/install-action@v2
         with:
           tool: cargo-hack
-      - name: cargo hack test --feature-powerset
-        run: cargo hack test --feature-powerset --keep-going
+      - name: cargo hack test --workspace --feature-powerset
+        run: cargo hack test --workspace --feature-powerset --keep-going

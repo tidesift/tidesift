@@ -1,0 +1,44 @@
+[package]
+name = "tidesift-proto"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+homepage.workspace = true
+documentation = "https://docs.rs/tidesift-proto"
+description = "Core protocol traits and foundation types for TideSift market data pipelines"
+license.workspace = true
+readme = "README.md"
+keywords = ["market-data", "indexing", "no-std", "protocol", "trading"]
+categories = ["data-structures", "no-std", "no-std::no-alloc"]
+exclude = ["/.github/", "/ci/", "/.codecov.yml", "/deny.toml"]
+
+# The tiers. With no feature the crate is `no_std` and allocates nothing; `alloc` adds the heap
+# types and `std` the standard library, and the two are independent: `std` does not imply `alloc`.
+# All four combinations are valid builds, and `ci.yml` builds and tests each of them. A feature
+# for an optional dependency turns that dependency on and nothing else (`x = ["dep:x"]`), and each
+# tier forwards to it weakly (`std = ["x?/std"]`, `alloc = ["x?/alloc"]`).
+[features]
+default = ["std"]
+alloc = ["cower/alloc", "jiff/alloc", "serde?/alloc"]
+std = ["cower/std", "jiff/std", "serde?/std"]
+async = []
+serde = ["dep:serde", "jiff/serde"]
+
+[dependencies]
+cower = { workspace = true }
+jiff = { workspace = true }
+serde = { workspace = true, optional = true }
+
+[dev-dependencies]
+serde_json = { workspace = true }
+
+[lints]
+workspace = true
+
+[lib]
+bench = false
+
+[package.metadata.docs.rs]
+all-features = true
+rustdoc-args = ["--cfg", "docsrs"]

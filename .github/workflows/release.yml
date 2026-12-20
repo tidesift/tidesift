@@ -185,7 +185,7 @@ jobs:
           fi
 
           # The package builds from its own tarball.
-          cargo publish --dry-run
+          cargo publish --dry-run -p "$name"
 
           {
             echo "name=$name"
@@ -244,7 +244,7 @@ jobs:
             echo "::error::the token exchange succeeded but returned no token, so there is nothing to publish with"
             exit 1
           fi
-          cargo publish
+          cargo publish -p "${{ needs.verify.outputs.name }}"
 
   github-release:
     name: Create the GitHub Release

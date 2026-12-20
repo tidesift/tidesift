@@ -1,6 +1,6 @@
 # Changelog
 
-All notable changes to this crate are documented here. The project follows semantic versioning;
+All notable changes to this workspace are documented here. The project follows semantic versioning;
 before 1.0, a minor bump (0.x to 0.y) signals a breaking change.
 
 New entries go under `## Unreleased`. A release renames that section to `## X.Y.Z (YYYY-MM-DD)` and
@@ -8,3 +8,6 @@ opens a new, empty `## Unreleased` above it. `ci/changelog.sh` checks this struc
 request, and `release.yml` publishes the released section as the GitHub Release notes.
 
 ## Unreleased
+
+- Convert repository into a Cargo workspace and introduce `tidesift-proto` core kernel modules
+  (`name`, `id`, `time`, `source`, `codec`, `record`, and `columnar`).
