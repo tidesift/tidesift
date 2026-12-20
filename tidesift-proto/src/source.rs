@@ -1,0 +1,1324 @@
+//! Market source contracts, continuity events, and zero-overhead multi-venue composition.
+//!
+//! Single-venue sources implement [`MarketSource`] (synchronous, zero-allocation) and optionally
+//! `AsyncMarketSource` (behind the `async` feature, using native RPITIT `core::future::Future`
+//! with zero `BoxFuture` or runtime dependencies). Multi-venue streams compose via
+//! [`CompositeSource`], which preserves each venue's independent [`Checkpoint`] and
+//! [`ContinuityEvent`] without fabricating any global cross-venue sequence number.
+
+use core::fmt;
+
+use crate::time::{EventEnvelope, Timestamp};
+
+/// A monotonically comparable position marker within a single market source stream.
+///
+/// Checkpoints define a total order within their own venue or replay stream. Multi-venue
+/// composition via [`CompositeSource`] keeps each venue's checkpoint strictly independent rather
+/// than fabricating a fake global order across venues.
+pub trait Checkpoint: Clone + Ord {}
+
+macro_rules! impl_primitive_checkpoint {
+  ($($ty:ty),* $(,)?) => {
+    $(impl Checkpoint for $ty {})*
+  };
+}
+
+impl_primitive_checkpoint!(
+  u8, u16, u32, u64, u128, usize, i8, i16, i32, i64, i128, isize, Timestamp
+);
+
+impl<A: Checkpoint, B: Checkpoint> Checkpoint for (A, B) {}
+impl<A: Checkpoint, B: Checkpoint, C: Checkpoint> Checkpoint for (A, B, C) {}
+
+/// Categorizes why a market data stream experienced a discontinuity gap.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum GapReason {
+  /// Sequence numbers jumped, indicating missed messages or frames.
+  SequenceGap,
+  /// The upstream transport disconnected and reconnected.
+  Reconnect,
+  /// A local ring or channel overflowed and dropped frames.
+  BufferOverflow,
+  /// The upstream venue explicitly signaled a data gap.
+  UpstreamSignal,
+  /// The cause of the gap was not classified.
+  Unknown,
+}
+
+impl GapReason {
+  /// Returns the canonical snake-case string representation of this gap reason.
+  #[inline]
+  pub const fn as_str(&self) -> &'static str {
+    match self {
+      Self::SequenceGap => "sequence_gap",
+      Self::Reconnect => "reconnect",
+      Self::BufferOverflow => "buffer_overflow",
+      Self::UpstreamSignal => "upstream_signal",
+      Self::Unknown => "unknown",
+    }
+  }
+}
+
+impl fmt::Display for GapReason {
+  fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+    f.write_str(self.as_str())
+  }
+}
+
+/// Structured metadata describing a detected discontinuity gap in a market data stream.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct GapInfo {
+  reason: GapReason,
+  from_timestamp: Option<Timestamp>,
+  to_timestamp: Option<Timestamp>,
+  missed_count: Option<u64>,
+}
+
+impl GapInfo {
+  /// Creates a gap descriptor with the given [`GapReason`] and no bounds set yet.
+  #[inline]
+  pub const fn new(reason: GapReason) -> Self {
+    Self {
+      reason,
+      from_timestamp: None,
+      to_timestamp: None,
+      missed_count: None,
+    }
+  }
+
+  /// Records the last known timestamp before the gap began.
+  #[must_use]
+  #[inline]
+  pub const fn with_from_timestamp(mut self, from_timestamp: Timestamp) -> Self {
+    self.from_timestamp = Some(from_timestamp);
+    self
+  }
+
+  /// Records the first known timestamp after the gap ended.
+  #[must_use]
+  #[inline]
+  pub const fn with_to_timestamp(mut self, to_timestamp: Timestamp) -> Self {
+    self.to_timestamp = Some(to_timestamp);
+    self
+  }
+
+  /// Records the number of missed messages or sequence steps, if known.
+  #[must_use]
+  #[inline]
+  pub const fn with_missed_count(mut self, missed_count: u64) -> Self {
+    self.missed_count = Some(missed_count);
+    self
+  }
+
+  /// Returns why the gap occurred.
+  #[inline]
+  pub const fn reason(&self) -> GapReason {
+    self.reason
+  }
+
+  /// Returns the timestamp immediately preceding the gap, if known.
+  #[inline]
+  pub const fn from_timestamp(&self) -> Option<Timestamp> {
+    self.from_timestamp
+  }
+
+  /// Returns the timestamp immediately following the gap, if known.
+  #[inline]
+  pub const fn to_timestamp(&self) -> Option<Timestamp> {
+    self.to_timestamp
+  }
+
+  /// Returns the estimated or exact number of missed messages, if known.
+  #[inline]
+  pub const fn missed_count(&self) -> Option<u64> {
+    self.missed_count
+  }
+}
+
+/// Stream continuity notification emitted by a market source alongside normal events.
+///
+/// Covers venue session epoch resets, reconnect or sequence gaps, full L2 snapshot resyncs, and
+/// on-chain DEX reorganizations requiring rollback to an earlier checkpoint.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ContinuityEvent<C> {
+  /// The venue reset its session epoch; prior sequence numbers are no longer comparable.
+  EpochReset,
+  /// One or more events may have been lost between checkpoints.
+  Gap(GapInfo),
+  /// Downstream state should resynchronize from a fresh full snapshot.
+  SnapshotResync,
+  /// Previously emitted state after the enclosed checkpoint was invalidated.
+  Rollback(C),
+}
+
+impl<C> ContinuityEvent<C> {
+  /// Returns `true` if this event is [`Self::EpochReset`].
+  #[inline]
+  pub const fn is_epoch_reset(&self) -> bool {
+    matches!(self, Self::EpochReset)
+  }
+
+  /// Returns `true` if this event is [`Self::Gap`].
+  #[inline]
+  pub const fn is_gap(&self) -> bool {
+    matches!(self, Self::Gap(_))
+  }
+
+  /// Returns `true` if this event is [`Self::SnapshotResync`].
+  #[inline]
+  pub const fn is_snapshot_resync(&self) -> bool {
+    matches!(self, Self::SnapshotResync)
+  }
+
+  /// Returns `true` if this event is [`Self::Rollback`].
+  #[inline]
+  pub const fn is_rollback(&self) -> bool {
+    matches!(self, Self::Rollback(_))
+  }
+
+  /// Returns the [`GapInfo`] payload when this event is [`Self::Gap`].
+  #[inline]
+  pub const fn as_gap(&self) -> Option<&GapInfo> {
+    match self {
+      Self::Gap(info) => Some(info),
+      _ => None,
+    }
+  }
+
+  /// Returns a reference to the rollback checkpoint when this event is [`Self::Rollback`].
+  #[inline]
+  pub const fn as_rollback(&self) -> Option<&C> {
+    match self {
+      Self::Rollback(checkpoint) => Some(checkpoint),
+      _ => None,
+    }
+  }
+
+  /// Consumes the event and returns the rollback checkpoint if this is [`Self::Rollback`].
+  #[inline]
+  pub fn into_rollback(self) -> Option<C> {
+    match self {
+      Self::Rollback(checkpoint) => Some(checkpoint),
+      _ => None,
+    }
+  }
+
+  /// Transforms the checkpoint inside [`Self::Rollback`], leaving other variants unchanged.
+  #[inline]
+  pub fn map_checkpoint<C2>(self, f: impl FnOnce(C) -> C2) -> ContinuityEvent<C2> {
+    match self {
+      Self::EpochReset => ContinuityEvent::EpochReset,
+      Self::Gap(info) => ContinuityEvent::Gap(info),
+      Self::SnapshotResync => ContinuityEvent::SnapshotResync,
+      Self::Rollback(checkpoint) => ContinuityEvent::Rollback(f(checkpoint)),
+    }
+  }
+}
+
+/// An item produced by a single-venue [`MarketSource`] (or `AsyncMarketSource`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum SourceItem<C, E> {
+  /// A market event carrying its dual timestamps and checkpoint.
+  Event(EventEnvelope<C, E>),
+  /// A stream continuity notification.
+  Continuity(ContinuityEvent<C>),
+}
+
+impl<C, E> SourceItem<C, E> {
+  /// Returns `true` if this item is [`Self::Event`].
+  #[inline]
+  pub const fn is_event(&self) -> bool {
+    matches!(self, Self::Event(_))
+  }
+
+  /// Returns `true` if this item is [`Self::Continuity`].
+  #[inline]
+  pub const fn is_continuity(&self) -> bool {
+    matches!(self, Self::Continuity(_))
+  }
+
+  /// Borrows the inner [`EventEnvelope`] if this item is [`Self::Event`].
+  #[inline]
+  pub const fn as_event(&self) -> Option<&EventEnvelope<C, E>> {
+    match self {
+      Self::Event(envelope) => Some(envelope),
+      Self::Continuity(_) => None,
+    }
+  }
+
+  /// Borrows the inner [`ContinuityEvent`] if this item is [`Self::Continuity`].
+  #[inline]
+  pub const fn as_continuity(&self) -> Option<&ContinuityEvent<C>> {
+    match self {
+      Self::Continuity(event) => Some(event),
+      Self::Event(_) => None,
+    }
+  }
+
+  /// Consumes the item and returns the inner [`EventEnvelope`] if this is [`Self::Event`].
+  #[inline]
+  pub fn into_event(self) -> Option<EventEnvelope<C, E>> {
+    match self {
+      Self::Event(envelope) => Some(envelope),
+      Self::Continuity(_) => None,
+    }
+  }
+
+  /// Consumes the item and returns the inner [`ContinuityEvent`] if this is [`Self::Continuity`].
+  #[inline]
+  pub fn into_continuity(self) -> Option<ContinuityEvent<C>> {
+    match self {
+      Self::Continuity(event) => Some(event),
+      Self::Event(_) => None,
+    }
+  }
+
+  /// Transforms the payload inside [`Self::Event`], leaving continuity notifications unchanged.
+  #[inline]
+  pub fn map_event<U>(self, f: impl FnOnce(E) -> U) -> SourceItem<C, U> {
+    match self {
+      Self::Event(envelope) => SourceItem::Event(envelope.map_payload(f)),
+      Self::Continuity(event) => SourceItem::Continuity(event),
+    }
+  }
+
+  /// Transforms the checkpoint inside both events and rollback continuity notifications.
+  #[inline]
+  pub fn map_checkpoint<C2>(self, f: impl FnOnce(C) -> C2) -> SourceItem<C2, E> {
+    match self {
+      Self::Event(envelope) => SourceItem::Event(envelope.map_checkpoint(f)),
+      Self::Continuity(event) => SourceItem::Continuity(event.map_checkpoint(f)),
+    }
+  }
+}
+
+/// Identifies which branch of a [`CompositeSource`] produced an item or error.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum VenueBranch<L, R> {
+  /// Value emitted by the left source branch.
+  Left(L),
+  /// Value emitted by the right source branch.
+  Right(R),
+}
+
+impl<L, R> VenueBranch<L, R> {
+  /// Returns `true` if this value came from the left branch.
+  #[inline]
+  pub const fn is_left(&self) -> bool {
+    matches!(self, Self::Left(_))
+  }
+
+  /// Returns `true` if this value came from the right branch.
+  #[inline]
+  pub const fn is_right(&self) -> bool {
+    matches!(self, Self::Right(_))
+  }
+
+  /// Borrows the left value if this is [`Self::Left`].
+  #[inline]
+  pub const fn as_left(&self) -> Option<&L> {
+    match self {
+      Self::Left(left) => Some(left),
+      Self::Right(_) => None,
+    }
+  }
+
+  /// Borrows the right value if this is [`Self::Right`].
+  #[inline]
+  pub const fn as_right(&self) -> Option<&R> {
+    match self {
+      Self::Right(right) => Some(right),
+      Self::Left(_) => None,
+    }
+  }
+
+  /// Consumes the branch and returns the left value if this is [`Self::Left`].
+  #[inline]
+  pub fn into_left(self) -> Option<L> {
+    match self {
+      Self::Left(left) => Some(left),
+      Self::Right(_) => None,
+    }
+  }
+
+  /// Consumes the branch and returns the right value if this is [`Self::Right`].
+  #[inline]
+  pub fn into_right(self) -> Option<R> {
+    match self {
+      Self::Right(right) => Some(right),
+      Self::Left(_) => None,
+    }
+  }
+
+  /// Transforms the left value if present.
+  #[inline]
+  pub fn map_left<L2>(self, f: impl FnOnce(L) -> L2) -> VenueBranch<L2, R> {
+    match self {
+      Self::Left(left) => VenueBranch::Left(f(left)),
+      Self::Right(right) => VenueBranch::Right(right),
+    }
+  }
+
+  /// Transforms the right value if present.
+  #[inline]
+  pub fn map_right<R2>(self, f: impl FnOnce(R) -> R2) -> VenueBranch<L, R2> {
+    match self {
+      Self::Left(left) => VenueBranch::Left(left),
+      Self::Right(right) => VenueBranch::Right(f(right)),
+    }
+  }
+}
+
+/// Synchronous, zero-allocation single-venue market data source contract.
+///
+/// Covers both live market feeds and historical archive replay sources (such as Parquet replay).
+pub trait MarketSource {
+  /// Venue-local monotonic checkpoint type.
+  type Checkpoint: Checkpoint;
+  /// Domain event payload emitted by this source.
+  type Event;
+  /// Subscription or replay filter pushdown descriptor.
+  type Filter;
+  /// Source transport, decode, or replay error type.
+  type Error;
+
+  /// Configures the active subscription or replay filter on this source.
+  ///
+  /// # Errors
+  ///
+  /// Returns [`Self::Error`] if the source rejects or cannot apply the filter.
+  fn set_filter(&mut self, filter: Self::Filter) -> Result<(), Self::Error>;
+
+  /// Positions the source to resume after `checkpoint`, or from its initial position when `None`.
+  ///
+  /// # Errors
+  ///
+  /// Returns [`Self::Error`] if seeking fails or the checkpoint is out of range.
+  fn seek(&mut self, checkpoint: Option<&Self::Checkpoint>) -> Result<(), Self::Error>;
+
+  /// Polls the next event or continuity signal from this source.
+  ///
+  /// Returns `Ok(None)` when the stream has ended or no item is immediately available.
+  ///
+  /// # Errors
+  ///
+  /// Returns [`Self::Error`] if reading or decoding the next item fails.
+  fn next_item(&mut self)
+  -> Result<Option<SourceItem<Self::Checkpoint, Self::Event>>, Self::Error>;
+}
+
+/// Asynchronous single-venue market data source contract using native RPITIT futures.
+///
+/// Requires no runtime dependency (`tokio` or `async-std`) and allocates no `BoxFuture`.
+#[cfg(feature = "async")]
+#[cfg_attr(docsrs, doc(cfg(feature = "async")))]
+pub trait AsyncMarketSource {
+  /// Venue-local monotonic checkpoint type.
+  type Checkpoint: Checkpoint;
+  /// Domain event payload emitted by this source.
+  type Event;
+  /// Subscription or replay filter pushdown descriptor.
+  type Filter;
+  /// Source transport, decode, or replay error type.
+  type Error;
+
+  /// Asynchronously configures the active subscription or replay filter on this source.
+  fn set_filter(
+    &mut self,
+    filter: Self::Filter,
+  ) -> impl core::future::Future<Output = Result<(), Self::Error>>;
+
+  /// Asynchronously positions the source to resume after `checkpoint`, or from its initial
+  /// position when `None`.
+  fn seek(
+    &mut self,
+    checkpoint: Option<&Self::Checkpoint>,
+  ) -> impl core::future::Future<Output = Result<(), Self::Error>>;
+
+  /// Asynchronously awaits the next event or continuity signal from this source.
+  ///
+  /// Returns `Ok(None)` when the stream has ended. Implementations composed through
+  /// [`CompositeSource`] should be cancellation-safe so dropping an unresolved future does not
+  /// lose or corrupt buffered events.
+  fn next_item(
+    &mut self,
+  ) -> impl core::future::Future<
+    Output = Result<Option<SourceItem<Self::Checkpoint, Self::Event>>, Self::Error>,
+  >;
+}
+
+/// Synchronous polling interface unifying single-venue [`MarketSource`]s and nested
+/// [`CompositeSource`] trees.
+pub trait SourcePoll {
+  /// Output item yielded by this source or composite tree.
+  type Item;
+  /// Error yielded by this source or composite tree.
+  type Error;
+
+  /// Polls the next item without fabricating cross-venue ordering.
+  ///
+  /// # Errors
+  ///
+  /// Returns [`Self::Error`] if the underlying source encounters an error.
+  fn poll_next_item(&mut self) -> Result<Option<Self::Item>, Self::Error>;
+}
+
+impl<S: MarketSource> SourcePoll for S {
+  type Item = SourceItem<S::Checkpoint, S::Event>;
+  type Error = S::Error;
+
+  #[inline]
+  fn poll_next_item(&mut self) -> Result<Option<Self::Item>, Self::Error> {
+    self.next_item()
+  }
+}
+
+/// Asynchronous polling interface unifying single-venue [`AsyncMarketSource`]s and nested
+/// [`CompositeSource`] trees.
+#[cfg(feature = "async")]
+#[cfg_attr(docsrs, doc(cfg(feature = "async")))]
+pub trait AsyncSourcePoll {
+  /// Output item yielded by this source or composite tree.
+  type Item;
+  /// Error yielded by this source or composite tree.
+  type Error;
+
+  /// Asynchronously polls the next item without fabricating cross-venue ordering.
+  ///
+  /// Implementations composed through [`CompositeSource`] should be cancellation-safe.
+  fn poll_next_item_async(
+    &mut self,
+  ) -> impl core::future::Future<Output = Result<Option<Self::Item>, Self::Error>>;
+}
+
+#[cfg(feature = "async")]
+#[cfg_attr(docsrs, doc(cfg(feature = "async")))]
+impl<S: AsyncMarketSource> AsyncSourcePoll for S {
+  type Item = SourceItem<S::Checkpoint, S::Event>;
+  type Error = S::Error;
+
+  #[inline]
+  fn poll_next_item_async(
+    &mut self,
+  ) -> impl core::future::Future<Output = Result<Option<Self::Item>, Self::Error>> {
+    self.next_item()
+  }
+}
+
+/// Item type yielded by a synchronous [`CompositeSource`].
+pub type CompositeItem<L, R> = VenueBranch<<L as SourcePoll>::Item, <R as SourcePoll>::Item>;
+
+/// Error type yielded by a synchronous [`CompositeSource`].
+pub type CompositeError<L, R> = VenueBranch<<L as SourcePoll>::Error, <R as SourcePoll>::Error>;
+
+/// Item type yielded by an asynchronous [`CompositeSource`].
+#[cfg(feature = "async")]
+#[cfg_attr(docsrs, doc(cfg(feature = "async")))]
+pub type AsyncCompositeItem<L, R> =
+  VenueBranch<<L as AsyncSourcePoll>::Item, <R as AsyncSourcePoll>::Item>;
+
+/// Error type yielded by an asynchronous [`CompositeSource`].
+#[cfg(feature = "async")]
+#[cfg_attr(docsrs, doc(cfg(feature = "async")))]
+pub type AsyncCompositeError<L, R> =
+  VenueBranch<<L as AsyncSourcePoll>::Error, <R as AsyncSourcePoll>::Error>;
+
+/// Zero-overhead generic combinator composing multiple venue sources while preserving each
+/// venue's independent [`Checkpoint`] and [`ContinuityEvent`].
+///
+/// Polling alternates priority between `left` and `right` after each yielded item or error so a
+/// busy venue cannot starve its sibling. Compose more than two venues by nesting
+/// `CompositeSource<A, CompositeSource<B, C>>` or chaining [`Self::join`].
+#[derive(Debug, Clone)]
+pub struct CompositeSource<L, R> {
+  left: L,
+  right: R,
+  prefer_left: bool,
+}
+
+impl<L, R> CompositeSource<L, R> {
+  /// Combines two sources into a fair round-robin composite source.
+  #[inline]
+  pub const fn new(left: L, right: R) -> Self {
+    Self {
+      left,
+      right,
+      prefer_left: true,
+    }
+  }
+
+  /// Appends an additional source branch, producing a nested composite tree with zero allocation.
+  #[must_use]
+  #[inline]
+  pub const fn join<N>(self, next: N) -> CompositeSource<Self, N> {
+    CompositeSource::new(self, next)
+  }
+
+  /// Borrows the left source branch.
+  #[inline]
+  pub const fn left(&self) -> &L {
+    &self.left
+  }
+
+  /// Borrows the right source branch.
+  #[inline]
+  pub const fn right(&self) -> &R {
+    &self.right
+  }
+
+  /// Mutably borrows the left source branch.
+  #[inline]
+  pub const fn left_mut(&mut self) -> &mut L {
+    &mut self.left
+  }
+
+  /// Mutably borrows the right source branch.
+  #[inline]
+  pub const fn right_mut(&mut self) -> &mut R {
+    &mut self.right
+  }
+
+  /// Consumes the composite source and returns `(left, right)`.
+  #[inline]
+  pub fn into_parts(self) -> (L, R) {
+    (self.left, self.right)
+  }
+}
+
+impl<L: SourcePoll, R: SourcePoll> SourcePoll for CompositeSource<L, R> {
+  type Item = VenueBranch<L::Item, R::Item>;
+  type Error = VenueBranch<L::Error, R::Error>;
+
+  fn poll_next_item(&mut self) -> Result<Option<Self::Item>, Self::Error> {
+    if self.prefer_left {
+      match self.left.poll_next_item() {
+        Ok(Some(item)) => {
+          self.prefer_left = false;
+          Ok(Some(VenueBranch::Left(item)))
+        }
+        Err(err) => {
+          self.prefer_left = false;
+          Err(VenueBranch::Left(err))
+        }
+        Ok(None) => match self.right.poll_next_item() {
+          Ok(Some(item)) => {
+            self.prefer_left = true;
+            Ok(Some(VenueBranch::Right(item)))
+          }
+          Err(err) => {
+            self.prefer_left = true;
+            Err(VenueBranch::Right(err))
+          }
+          Ok(None) => Ok(None),
+        },
+      }
+    } else {
+      match self.right.poll_next_item() {
+        Ok(Some(item)) => {
+          self.prefer_left = true;
+          Ok(Some(VenueBranch::Right(item)))
+        }
+        Err(err) => {
+          self.prefer_left = true;
+          Err(VenueBranch::Right(err))
+        }
+        Ok(None) => match self.left.poll_next_item() {
+          Ok(Some(item)) => {
+            self.prefer_left = false;
+            Ok(Some(VenueBranch::Left(item)))
+          }
+          Err(err) => {
+            self.prefer_left = false;
+            Err(VenueBranch::Left(err))
+          }
+          Ok(None) => Ok(None),
+        },
+      }
+    }
+  }
+}
+
+impl<L: SourcePoll, R: SourcePoll> CompositeSource<L, R> {
+  /// Polls the next tagged item from either branch using fair round-robin priority.
+  ///
+  /// # Errors
+  ///
+  /// Returns [`VenueBranch::Left`] or [`VenueBranch::Right`] wrapping the failing branch's error.
+  #[inline]
+  pub fn next_item(&mut self) -> Result<Option<CompositeItem<L, R>>, CompositeError<L, R>> {
+    <Self as SourcePoll>::poll_next_item(self)
+  }
+}
+
+impl<L: MarketSource, R: MarketSource> CompositeSource<L, R> {
+  /// Configures the filter on the left venue source independently.
+  ///
+  /// # Errors
+  ///
+  /// Returns `L::Error` if configuring the left source fails.
+  #[inline]
+  pub fn set_left_filter(&mut self, filter: L::Filter) -> Result<(), L::Error> {
+    self.left.set_filter(filter)
+  }
+
+  /// Configures the filter on the right venue source independently.
+  ///
+  /// # Errors
+  ///
+  /// Returns `R::Error` if configuring the right source fails.
+  #[inline]
+  pub fn set_right_filter(&mut self, filter: R::Filter) -> Result<(), R::Error> {
+    self.right.set_filter(filter)
+  }
+
+  /// Seeks the left venue source to its own independent checkpoint.
+  ///
+  /// # Errors
+  ///
+  /// Returns `L::Error` if seeking the left source fails.
+  #[inline]
+  pub fn seek_left(&mut self, checkpoint: Option<&L::Checkpoint>) -> Result<(), L::Error> {
+    self.left.seek(checkpoint)
+  }
+
+  /// Seeks the right venue source to its own independent checkpoint.
+  ///
+  /// # Errors
+  ///
+  /// Returns `R::Error` if seeking the right source fails.
+  #[inline]
+  pub fn seek_right(&mut self, checkpoint: Option<&R::Checkpoint>) -> Result<(), R::Error> {
+    self.right.seek(checkpoint)
+  }
+
+  /// Seeks both venue sources using their independent checkpoints.
+  ///
+  /// Seeks `left` first and then `right`. If `right` fails after `left` succeeded, `left` retains
+  /// its updated position because venue streams are independent.
+  ///
+  /// # Errors
+  ///
+  /// Returns [`VenueBranch::Left`] or [`VenueBranch::Right`] wrapping the failing venue's error.
+  #[inline]
+  pub fn seek_both(
+    &mut self,
+    left: Option<&L::Checkpoint>,
+    right: Option<&R::Checkpoint>,
+  ) -> Result<(), VenueBranch<L::Error, R::Error>> {
+    self.left.seek(left).map_err(VenueBranch::Left)?;
+    self.right.seek(right).map_err(VenueBranch::Right)?;
+    Ok(())
+  }
+}
+
+#[cfg(feature = "async")]
+#[cfg_attr(docsrs, doc(cfg(feature = "async")))]
+impl<L: AsyncSourcePoll, R: AsyncSourcePoll> AsyncSourcePoll for CompositeSource<L, R> {
+  type Item = VenueBranch<L::Item, R::Item>;
+  type Error = VenueBranch<L::Error, R::Error>;
+
+  fn poll_next_item_async(
+    &mut self,
+  ) -> impl core::future::Future<Output = Result<Option<Self::Item>, Self::Error>> {
+    use core::{
+      future::{Future, poll_fn},
+      pin::pin,
+      task::Poll,
+    };
+
+    async move {
+      let prefer_left = self.prefer_left;
+      let mut left_done = false;
+      let mut right_done = false;
+      let mut left_fut = pin!(self.left.poll_next_item_async());
+      let mut right_fut = pin!(self.right.poll_next_item_async());
+
+      let result = poll_fn(|cx| {
+        if prefer_left {
+          if !left_done {
+            match left_fut.as_mut().poll(cx) {
+              Poll::Ready(Ok(Some(item))) => return Poll::Ready(Ok(Some(VenueBranch::Left(item)))),
+              Poll::Ready(Err(err)) => return Poll::Ready(Err(VenueBranch::Left(err))),
+              Poll::Ready(Ok(None)) => left_done = true,
+              Poll::Pending => {}
+            }
+          }
+          if !right_done {
+            match right_fut.as_mut().poll(cx) {
+              Poll::Ready(Ok(Some(item))) => {
+                return Poll::Ready(Ok(Some(VenueBranch::Right(item))));
+              }
+              Poll::Ready(Err(err)) => return Poll::Ready(Err(VenueBranch::Right(err))),
+              Poll::Ready(Ok(None)) => right_done = true,
+              Poll::Pending => {}
+            }
+          }
+        } else {
+          if !right_done {
+            match right_fut.as_mut().poll(cx) {
+              Poll::Ready(Ok(Some(item))) => {
+                return Poll::Ready(Ok(Some(VenueBranch::Right(item))));
+              }
+              Poll::Ready(Err(err)) => return Poll::Ready(Err(VenueBranch::Right(err))),
+              Poll::Ready(Ok(None)) => right_done = true,
+              Poll::Pending => {}
+            }
+          }
+          if !left_done {
+            match left_fut.as_mut().poll(cx) {
+              Poll::Ready(Ok(Some(item))) => return Poll::Ready(Ok(Some(VenueBranch::Left(item)))),
+              Poll::Ready(Err(err)) => return Poll::Ready(Err(VenueBranch::Left(err))),
+              Poll::Ready(Ok(None)) => left_done = true,
+              Poll::Pending => {}
+            }
+          }
+        }
+
+        if left_done && right_done {
+          Poll::Ready(Ok(None))
+        } else {
+          Poll::Pending
+        }
+      })
+      .await;
+
+      match &result {
+        Ok(Some(VenueBranch::Left(_))) | Err(VenueBranch::Left(_)) => self.prefer_left = false,
+        Ok(Some(VenueBranch::Right(_))) | Err(VenueBranch::Right(_)) => self.prefer_left = true,
+        Ok(None) => {}
+      }
+
+      result
+    }
+  }
+}
+
+#[cfg(feature = "async")]
+#[cfg_attr(docsrs, doc(cfg(feature = "async")))]
+impl<L: AsyncSourcePoll, R: AsyncSourcePoll> CompositeSource<L, R> {
+  /// Asynchronously awaits the next tagged item from either branch using fair round-robin
+  /// priority without blocking one ready venue behind a pending sibling.
+  #[inline]
+  pub fn next_item_async(
+    &mut self,
+  ) -> impl core::future::Future<
+    Output = Result<Option<AsyncCompositeItem<L, R>>, AsyncCompositeError<L, R>>,
+  > {
+    <Self as AsyncSourcePoll>::poll_next_item_async(self)
+  }
+}
+
+#[cfg(feature = "async")]
+#[cfg_attr(docsrs, doc(cfg(feature = "async")))]
+impl<L: AsyncMarketSource, R: AsyncMarketSource> CompositeSource<L, R> {
+  /// Asynchronously configures the filter on the left venue source independently.
+  #[inline]
+  pub async fn set_left_filter_async(&mut self, filter: L::Filter) -> Result<(), L::Error> {
+    self.left.set_filter(filter).await
+  }
+
+  /// Asynchronously configures the filter on the right venue source independently.
+  #[inline]
+  pub async fn set_right_filter_async(&mut self, filter: R::Filter) -> Result<(), R::Error> {
+    self.right.set_filter(filter).await
+  }
+
+  /// Asynchronously seeks the left venue source to its own independent checkpoint.
+  #[inline]
+  pub async fn seek_left_async(
+    &mut self,
+    checkpoint: Option<&L::Checkpoint>,
+  ) -> Result<(), L::Error> {
+    self.left.seek(checkpoint).await
+  }
+
+  /// Asynchronously seeks the right venue source to its own independent checkpoint.
+  #[inline]
+  pub async fn seek_right_async(
+    &mut self,
+    checkpoint: Option<&R::Checkpoint>,
+  ) -> Result<(), R::Error> {
+    self.right.seek(checkpoint).await
+  }
+
+  /// Asynchronously seeks both venue sources using their independent checkpoints.
+  ///
+  /// Seeks `left` first and then `right`. If `right` fails after `left` succeeded, `left` retains
+  /// its updated position because venue streams are independent.
+  #[inline]
+  pub async fn seek_both_async(
+    &mut self,
+    left: Option<&L::Checkpoint>,
+    right: Option<&R::Checkpoint>,
+  ) -> Result<(), VenueBranch<L::Error, R::Error>> {
+    self.left.seek(left).await.map_err(VenueBranch::Left)?;
+    self.right.seek(right).await.map_err(VenueBranch::Right)?;
+    Ok(())
+  }
+}
+
+#[cfg(feature = "serde")]
+mod serde_impls {
+  use core::{fmt, marker::PhantomData};
+
+  use serde::{
+    Deserialize, Deserializer, Serialize, Serializer,
+    de::{self, EnumAccess, IgnoredAny, MapAccess, SeqAccess, VariantAccess, Visitor},
+    ser::SerializeStruct,
+  };
+
+  use super::{ContinuityEvent, EventEnvelope, GapInfo, GapReason, SourceItem, VenueBranch};
+  use crate::time::Timestamp;
+
+  const GAP_REASON_VARIANTS: &[&str] = &[
+    "sequence_gap",
+    "reconnect",
+    "buffer_overflow",
+    "upstream_signal",
+    "unknown",
+  ];
+
+  #[cfg_attr(docsrs, doc(cfg(feature = "serde")))]
+  impl Serialize for GapReason {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+      serializer.serialize_str(self.as_str())
+    }
+  }
+
+  #[cfg_attr(docsrs, doc(cfg(feature = "serde")))]
+  impl<'de> Deserialize<'de> for GapReason {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+      struct ReasonVisitor;
+
+      impl Visitor<'_> for ReasonVisitor {
+        type Value = GapReason;
+
+        fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+          formatter.write_str("a gap reason string")
+        }
+
+        fn visit_str<E: de::Error>(self, value: &str) -> Result<Self::Value, E> {
+          match value {
+            "sequence_gap" => Ok(GapReason::SequenceGap),
+            "reconnect" => Ok(GapReason::Reconnect),
+            "buffer_overflow" => Ok(GapReason::BufferOverflow),
+            "upstream_signal" => Ok(GapReason::UpstreamSignal),
+            "unknown" => Ok(GapReason::Unknown),
+            other => Err(E::unknown_variant(other, GAP_REASON_VARIANTS)),
+          }
+        }
+      }
+
+      deserializer.deserialize_str(ReasonVisitor)
+    }
+  }
+
+  const GAP_INFO_FIELDS: &[&str] = &["reason", "from_timestamp", "to_timestamp", "missed_count"];
+
+  #[cfg_attr(docsrs, doc(cfg(feature = "serde")))]
+  impl Serialize for GapInfo {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+      let mut state = serializer.serialize_struct("GapInfo", GAP_INFO_FIELDS.len())?;
+      state.serialize_field("reason", &self.reason)?;
+      state.serialize_field("from_timestamp", &self.from_timestamp)?;
+      state.serialize_field("to_timestamp", &self.to_timestamp)?;
+      state.serialize_field("missed_count", &self.missed_count)?;
+      state.end()
+    }
+  }
+
+  #[cfg_attr(docsrs, doc(cfg(feature = "serde")))]
+  impl<'de> Deserialize<'de> for GapInfo {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+      enum Field {
+        Reason,
+        FromTimestamp,
+        ToTimestamp,
+        MissedCount,
+        Ignore,
+      }
+
+      impl<'de> Deserialize<'de> for Field {
+        fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+          struct FieldVisitor;
+
+          impl Visitor<'_> for FieldVisitor {
+            type Value = Field;
+
+            fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+              formatter
+                .write_str("one of `reason`, `from_timestamp`, `to_timestamp`, or `missed_count`")
+            }
+
+            fn visit_str<E: de::Error>(self, value: &str) -> Result<Self::Value, E> {
+              match value {
+                "reason" => Ok(Field::Reason),
+                "from_timestamp" => Ok(Field::FromTimestamp),
+                "to_timestamp" => Ok(Field::ToTimestamp),
+                "missed_count" => Ok(Field::MissedCount),
+                _ => Ok(Field::Ignore),
+              }
+            }
+          }
+
+          deserializer.deserialize_identifier(FieldVisitor)
+        }
+      }
+
+      struct GapInfoVisitor;
+
+      impl<'de> Visitor<'de> for GapInfoVisitor {
+        type Value = GapInfo;
+
+        fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+          formatter.write_str("struct GapInfo")
+        }
+
+        fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+          let reason = seq
+            .next_element()?
+            .ok_or_else(|| de::Error::invalid_length(0, &self))?;
+          let from_timestamp = seq
+            .next_element()?
+            .ok_or_else(|| de::Error::invalid_length(1, &self))?;
+          let to_timestamp = seq
+            .next_element()?
+            .ok_or_else(|| de::Error::invalid_length(2, &self))?;
+          let missed_count = seq
+            .next_element()?
+            .ok_or_else(|| de::Error::invalid_length(3, &self))?;
+          Ok(GapInfo {
+            reason,
+            from_timestamp,
+            to_timestamp,
+            missed_count,
+          })
+        }
+
+        fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+          let mut reason: Option<GapReason> = None;
+          let mut from_timestamp: Option<Option<Timestamp>> = None;
+          let mut to_timestamp: Option<Option<Timestamp>> = None;
+          let mut missed_count: Option<Option<u64>> = None;
+
+          while let Some(key) = map.next_key::<Field>()? {
+            match key {
+              Field::Reason => {
+                if reason.is_some() {
+                  return Err(de::Error::duplicate_field("reason"));
+                }
+                reason = Some(map.next_value()?);
+              }
+              Field::FromTimestamp => {
+                if from_timestamp.is_some() {
+                  return Err(de::Error::duplicate_field("from_timestamp"));
+                }
+                from_timestamp = Some(map.next_value()?);
+              }
+              Field::ToTimestamp => {
+                if to_timestamp.is_some() {
+                  return Err(de::Error::duplicate_field("to_timestamp"));
+                }
+                to_timestamp = Some(map.next_value()?);
+              }
+              Field::MissedCount => {
+                if missed_count.is_some() {
+                  return Err(de::Error::duplicate_field("missed_count"));
+                }
+                missed_count = Some(map.next_value()?);
+              }
+              Field::Ignore => {
+                let _ = map.next_value::<IgnoredAny>()?;
+              }
+            }
+          }
+
+          let reason = reason.ok_or_else(|| de::Error::missing_field("reason"))?;
+          Ok(GapInfo {
+            reason,
+            from_timestamp: from_timestamp.flatten(),
+            to_timestamp: to_timestamp.flatten(),
+            missed_count: missed_count.flatten(),
+          })
+        }
+      }
+
+      deserializer.deserialize_struct("GapInfo", GAP_INFO_FIELDS, GapInfoVisitor)
+    }
+  }
+
+  const CONTINUITY_VARIANTS: &[&str] = &["EpochReset", "Gap", "SnapshotResync", "Rollback"];
+
+  #[cfg_attr(docsrs, doc(cfg(feature = "serde")))]
+  impl<C: Serialize> Serialize for ContinuityEvent<C> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+      match self {
+        Self::EpochReset => serializer.serialize_unit_variant("ContinuityEvent", 0, "EpochReset"),
+        Self::Gap(info) => serializer.serialize_newtype_variant("ContinuityEvent", 1, "Gap", info),
+        Self::SnapshotResync => {
+          serializer.serialize_unit_variant("ContinuityEvent", 2, "SnapshotResync")
+        }
+        Self::Rollback(checkpoint) => {
+          serializer.serialize_newtype_variant("ContinuityEvent", 3, "Rollback", checkpoint)
+        }
+      }
+    }
+  }
+
+  #[cfg_attr(docsrs, doc(cfg(feature = "serde")))]
+  impl<'de, C: Deserialize<'de>> Deserialize<'de> for ContinuityEvent<C> {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+      enum Variant {
+        EpochReset,
+        Gap,
+        SnapshotResync,
+        Rollback,
+      }
+
+      impl<'de> Deserialize<'de> for Variant {
+        fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+          struct VariantVisitor;
+
+          impl Visitor<'_> for VariantVisitor {
+            type Value = Variant;
+
+            fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+              formatter.write_str("variant identifier for ContinuityEvent")
+            }
+
+            fn visit_u64<E: de::Error>(self, value: u64) -> Result<Self::Value, E> {
+              match value {
+                0 => Ok(Variant::EpochReset),
+                1 => Ok(Variant::Gap),
+                2 => Ok(Variant::SnapshotResync),
+                3 => Ok(Variant::Rollback),
+                other => Err(E::invalid_value(
+                  de::Unexpected::Unsigned(other),
+                  &"variant index 0 <= i < 4",
+                )),
+              }
+            }
+
+            fn visit_str<E: de::Error>(self, value: &str) -> Result<Self::Value, E> {
+              match value {
+                "EpochReset" => Ok(Variant::EpochReset),
+                "Gap" => Ok(Variant::Gap),
+                "SnapshotResync" => Ok(Variant::SnapshotResync),
+                "Rollback" => Ok(Variant::Rollback),
+                other => Err(E::unknown_variant(other, CONTINUITY_VARIANTS)),
+              }
+            }
+          }
+
+          deserializer.deserialize_identifier(VariantVisitor)
+        }
+      }
+
+      struct EventVisitor<C>(PhantomData<C>);
+
+      impl<'de, C: Deserialize<'de>> Visitor<'de> for EventVisitor<C> {
+        type Value = ContinuityEvent<C>;
+
+        fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+          formatter.write_str("enum ContinuityEvent")
+        }
+
+        fn visit_enum<A: EnumAccess<'de>>(self, data: A) -> Result<Self::Value, A::Error> {
+          let (variant, access) = data.variant::<Variant>()?;
+          match variant {
+            Variant::EpochReset => {
+              access.unit_variant()?;
+              Ok(ContinuityEvent::EpochReset)
+            }
+            Variant::Gap => access
+              .newtype_variant::<GapInfo>()
+              .map(ContinuityEvent::Gap),
+            Variant::SnapshotResync => {
+              access.unit_variant()?;
+              Ok(ContinuityEvent::SnapshotResync)
+            }
+            Variant::Rollback => access.newtype_variant::<C>().map(ContinuityEvent::Rollback),
+          }
+        }
+      }
+
+      deserializer.deserialize_enum(
+        "ContinuityEvent",
+        CONTINUITY_VARIANTS,
+        EventVisitor(PhantomData),
+      )
+    }
+  }
+
+  const SOURCE_ITEM_VARIANTS: &[&str] = &["Event", "Continuity"];
+
+  #[cfg_attr(docsrs, doc(cfg(feature = "serde")))]
+  impl<C: Serialize, E: Serialize> Serialize for SourceItem<C, E> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+      match self {
+        Self::Event(envelope) => {
+          serializer.serialize_newtype_variant("SourceItem", 0, "Event", envelope)
+        }
+        Self::Continuity(event) => {
+          serializer.serialize_newtype_variant("SourceItem", 1, "Continuity", event)
+        }
+      }
+    }
+  }
+
+  #[cfg_attr(docsrs, doc(cfg(feature = "serde")))]
+  impl<'de, C: Deserialize<'de>, E: Deserialize<'de>> Deserialize<'de> for SourceItem<C, E> {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+      enum Variant {
+        Event,
+        Continuity,
+      }
+
+      impl<'de> Deserialize<'de> for Variant {
+        fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+          struct VariantVisitor;
+
+          impl Visitor<'_> for VariantVisitor {
+            type Value = Variant;
+
+            fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+              formatter.write_str("variant identifier for SourceItem")
+            }
+
+            fn visit_u64<E2: de::Error>(self, value: u64) -> Result<Self::Value, E2> {
+              match value {
+                0 => Ok(Variant::Event),
+                1 => Ok(Variant::Continuity),
+                other => Err(E2::invalid_value(
+                  de::Unexpected::Unsigned(other),
+                  &"variant index 0 <= i < 2",
+                )),
+              }
+            }
+
+            fn visit_str<E2: de::Error>(self, value: &str) -> Result<Self::Value, E2> {
+              match value {
+                "Event" => Ok(Variant::Event),
+                "Continuity" => Ok(Variant::Continuity),
+                other => Err(E2::unknown_variant(other, SOURCE_ITEM_VARIANTS)),
+              }
+            }
+          }
+
+          deserializer.deserialize_identifier(VariantVisitor)
+        }
+      }
+
+      struct ItemVisitor<C, E>(PhantomData<(C, E)>);
+
+      impl<'de, C: Deserialize<'de>, E: Deserialize<'de>> Visitor<'de> for ItemVisitor<C, E> {
+        type Value = SourceItem<C, E>;
+
+        fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+          formatter.write_str("enum SourceItem")
+        }
+
+        fn visit_enum<A: EnumAccess<'de>>(self, data: A) -> Result<Self::Value, A::Error> {
+          let (variant, access) = data.variant::<Variant>()?;
+          match variant {
+            Variant::Event => access
+              .newtype_variant::<EventEnvelope<C, E>>()
+              .map(SourceItem::Event),
+            Variant::Continuity => access
+              .newtype_variant::<ContinuityEvent<C>>()
+              .map(SourceItem::Continuity),
+          }
+        }
+      }
+
+      deserializer.deserialize_enum("SourceItem", SOURCE_ITEM_VARIANTS, ItemVisitor(PhantomData))
+    }
+  }
+
+  const VENUE_BRANCH_VARIANTS: &[&str] = &["Left", "Right"];
+
+  #[cfg_attr(docsrs, doc(cfg(feature = "serde")))]
+  impl<L: Serialize, R: Serialize> Serialize for VenueBranch<L, R> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+      match self {
+        Self::Left(left) => serializer.serialize_newtype_variant("VenueBranch", 0, "Left", left),
+        Self::Right(right) => {
+          serializer.serialize_newtype_variant("VenueBranch", 1, "Right", right)
+        }
+      }
+    }
+  }
+
+  #[cfg_attr(docsrs, doc(cfg(feature = "serde")))]
+  impl<'de, L: Deserialize<'de>, R: Deserialize<'de>> Deserialize<'de> for VenueBranch<L, R> {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+      enum Variant {
+        Left,
+        Right,
+      }
+
+      impl<'de> Deserialize<'de> for Variant {
+        fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+          struct VariantVisitor;
+
+          impl Visitor<'_> for VariantVisitor {
+            type Value = Variant;
+
+            fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+              formatter.write_str("variant identifier for VenueBranch")
+            }
+
+            fn visit_u64<E: de::Error>(self, value: u64) -> Result<Self::Value, E> {
+              match value {
+                0 => Ok(Variant::Left),
+                1 => Ok(Variant::Right),
+                other => Err(E::invalid_value(
+                  de::Unexpected::Unsigned(other),
+                  &"variant index 0 <= i < 2",
+                )),
+              }
+            }
+
+            fn visit_str<E: de::Error>(self, value: &str) -> Result<Self::Value, E> {
+              match value {
+                "Left" => Ok(Variant::Left),
+                "Right" => Ok(Variant::Right),
+                other => Err(E::unknown_variant(other, VENUE_BRANCH_VARIANTS)),
+              }
+            }
+          }
+
+          deserializer.deserialize_identifier(VariantVisitor)
+        }
+      }
+
+      struct BranchVisitor<L, R>(PhantomData<(L, R)>);
+
+      impl<'de, L: Deserialize<'de>, R: Deserialize<'de>> Visitor<'de> for BranchVisitor<L, R> {
+        type Value = VenueBranch<L, R>;
+
+        fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+          formatter.write_str("enum VenueBranch")
+        }
+
+        fn visit_enum<A: EnumAccess<'de>>(self, data: A) -> Result<Self::Value, A::Error> {
+          let (variant, access) = data.variant::<Variant>()?;
+          match variant {
+            Variant::Left => access.newtype_variant::<L>().map(VenueBranch::Left),
+            Variant::Right => access.newtype_variant::<R>().map(VenueBranch::Right),
+          }
+        }
+      }
+
+      deserializer.deserialize_enum(
+        "VenueBranch",
+        VENUE_BRANCH_VARIANTS,
+        BranchVisitor(PhantomData),
+      )
+    }
+  }
+}
+
+#[cfg(test)]
+mod tests;

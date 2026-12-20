@@ -16,8 +16,16 @@ pub use jiff;
 
 pub mod id;
 pub mod name;
+pub mod source;
 pub mod time;
 
 pub use id::{ClonePolicy, CloneStorage, IdCow, Identifiable};
 pub use name::{ColumnName, FieldName, InvalidByte, InvalidNameError, PipelineName, TableName};
+#[cfg(feature = "async")]
+#[cfg_attr(docsrs, doc(cfg(feature = "async")))]
+pub use source::{AsyncCompositeError, AsyncCompositeItem, AsyncMarketSource, AsyncSourcePoll};
+pub use source::{
+  Checkpoint, CompositeError, CompositeItem, CompositeSource, ContinuityEvent, GapInfo, GapReason,
+  MarketSource, SourceItem, SourcePoll, VenueBranch,
+};
 pub use time::{EventEnvelope, SignedDuration, Span, Timestamp};
