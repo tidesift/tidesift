@@ -468,6 +468,42 @@ fn const_durable_names_and_composite_source_end_to_end() {
   assert!(composite.next_item().unwrap().is_none());
 }
 
+#[test]
+fn downstream_custom_id_implements_clone_policy() {
+  use tidesift_proto::CloneStorage;
+
+  #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+  struct CustomOrderId(u64);
+
+  impl cower::ToOwned<ClonePolicy> for CustomOrderId {
+    type Owned = Self;
+    type Storage<'a> = CloneStorage<'a, Self>;
+  }
+
+  struct CustomOrder {
+    id: CustomOrderId,
+  }
+
+  impl Identifiable for CustomOrder {
+    type Id = CustomOrderId;
+    type IdBorrow = CustomOrderId;
+    type IdPolicy = ClonePolicy;
+
+    fn id(&self) -> &Self::Id {
+      &self.id
+    }
+  }
+
+  let order = CustomOrder {
+    id: CustomOrderId(777),
+  };
+  let cow: IdCow<'_, CustomOrder> = cower::Cow::borrowed(order.id());
+  assert_eq!(cow.into_owned(), CustomOrderId(777));
+
+  let tuple_cow: cower::Cow<'_, (u64, u32), ClonePolicy> = cower::Cow::borrowed(&(10u64, 2u32));
+  assert_eq!(tuple_cow.into_owned(), (10u64, 2u32));
+}
+
 #[cfg(any(feature = "std", feature = "alloc"))]
 #[test]
 fn heap_default_policy_identifiable_integration() {

@@ -11,7 +11,16 @@ use core::{
   cmp::Ordering,
   fmt,
   hash::{Hash, Hasher},
+  num::{
+    NonZeroI8, NonZeroI16, NonZeroI32, NonZeroI64, NonZeroI128, NonZeroIsize, NonZeroU8,
+    NonZeroU16, NonZeroU32, NonZeroU64, NonZeroU128, NonZeroUsize,
+  },
   ops::Deref,
+};
+
+use crate::{
+  name::{ColumnName, FieldName, PipelineName, TableName},
+  time::{Timestamp, civil},
 };
 
 /// Contract for entities carrying a strongly typed primary identifier.
@@ -36,13 +45,18 @@ pub trait Identifiable {
 pub type IdCow<'a, T> =
   cower::Cow<'a, <T as Identifiable>::IdBorrow, <T as Identifiable>::IdPolicy>;
 
-/// Zero-allocation `cower` policy for sized `Clone` (and `Copy`) identifiers such as `u64`,
-/// `u128`, or `[u8; 16]`.
+/// Zero-allocation `cower` policy for sized `Clone` (and `Copy`) identifiers such as integers,
+/// fixed byte arrays (`[u8; 16]`), tuples, timestamps, and durable names.
 ///
 /// Unlike `cower::DefaultPolicy`, which does not blanket-implement `ToOwned` for arbitrary
 /// `Clone` types when neither `std` nor `alloc` is enabled, `ClonePolicy` works in every feature
 /// tier with zero heap allocation and supports infallible `Cow::into_owned` and `Cow::to_mut` via
 /// [`CloneStorage`].
+///
+/// Built-in implementations cover all integer and `NonZero*` primitives, `bool`, `char`, fixed
+/// arrays `[T; N]`, 2- and 3-tuples, `Timestamp`, `civil::Date`, `civil::DateTime`, and the
+/// durable name types in [`crate::name`]. Downstream crates defining custom sized ID structs can
+/// implement `cower::ToOwned<ClonePolicy>` directly using [`CloneStorage`] as `Storage<'a>`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum ClonePolicy {}
 
@@ -194,7 +208,95 @@ impl<T: Hash> Hash for CloneStorage<'_, T> {
   }
 }
 
-impl<T: Clone> cower::ToOwned<ClonePolicy> for T {
+macro_rules! impl_clone_policy_copy {
+  ($($ty:ty),* $(,)?) => {
+    $(
+      impl cower::ToOwned<ClonePolicy> for $ty {
+        type Owned = Self;
+        type Storage<'a> = CloneStorage<'a, Self>;
+
+        #[inline]
+        fn to_owned<'a>(&'a self) -> Self::Owned
+        where
+          Self::Owned: From<&'a Self>,
+        {
+          *self
+        }
+
+        #[inline]
+        fn clone_into<'a>(&'a self, target: &mut Self::Owned)
+        where
+          Self::Owned: From<&'a Self>,
+        {
+          *target = *self;
+        }
+      }
+    )*
+  };
+}
+
+macro_rules! impl_clone_policy_clone {
+  ($($ty:ty),* $(,)?) => {
+    $(
+      impl cower::ToOwned<ClonePolicy> for $ty {
+        type Owned = Self;
+        type Storage<'a> = CloneStorage<'a, Self>;
+
+        #[inline]
+        fn to_owned<'a>(&'a self) -> Self::Owned
+        where
+          Self::Owned: From<&'a Self>,
+        {
+          self.clone()
+        }
+
+        #[inline]
+        fn clone_into<'a>(&'a self, target: &mut Self::Owned)
+        where
+          Self::Owned: From<&'a Self>,
+        {
+          target.clone_from(self);
+        }
+      }
+    )*
+  };
+}
+
+impl_clone_policy_copy!(
+  bool,
+  char,
+  u8,
+  u16,
+  u32,
+  u64,
+  u128,
+  usize,
+  i8,
+  i16,
+  i32,
+  i64,
+  i128,
+  isize,
+  NonZeroU8,
+  NonZeroU16,
+  NonZeroU32,
+  NonZeroU64,
+  NonZeroU128,
+  NonZeroUsize,
+  NonZeroI8,
+  NonZeroI16,
+  NonZeroI32,
+  NonZeroI64,
+  NonZeroI128,
+  NonZeroIsize,
+  Timestamp,
+  civil::Date,
+  civil::DateTime,
+);
+
+impl_clone_policy_clone!(TableName, ColumnName, FieldName, PipelineName);
+
+impl<T: Clone, const N: usize> cower::ToOwned<ClonePolicy> for [T; N] {
   type Owned = Self;
   type Storage<'a>
     = CloneStorage<'a, Self>
@@ -218,7 +320,58 @@ impl<T: Clone> cower::ToOwned<ClonePolicy> for T {
   }
 }
 
-impl<'a, T: Clone + 'a> cower::CowStorage<'a, T, ClonePolicy> for CloneStorage<'a, T> {
+impl<A: Clone, B: Clone> cower::ToOwned<ClonePolicy> for (A, B) {
+  type Owned = Self;
+  type Storage<'a>
+    = CloneStorage<'a, Self>
+  where
+    Self: 'a;
+
+  #[inline]
+  fn to_owned<'a>(&'a self) -> Self::Owned
+  where
+    Self::Owned: From<&'a Self>,
+  {
+    self.clone()
+  }
+
+  #[inline]
+  fn clone_into<'a>(&'a self, target: &mut Self::Owned)
+  where
+    Self::Owned: From<&'a Self>,
+  {
+    target.clone_from(self);
+  }
+}
+
+impl<A: Clone, B: Clone, C: Clone> cower::ToOwned<ClonePolicy> for (A, B, C) {
+  type Owned = Self;
+  type Storage<'a>
+    = CloneStorage<'a, Self>
+  where
+    Self: 'a;
+
+  #[inline]
+  fn to_owned<'a>(&'a self) -> Self::Owned
+  where
+    Self::Owned: From<&'a Self>,
+  {
+    self.clone()
+  }
+
+  #[inline]
+  fn clone_into<'a>(&'a self, target: &mut Self::Owned)
+  where
+    Self::Owned: From<&'a Self>,
+  {
+    target.clone_from(self);
+  }
+}
+
+impl<'a, T> cower::CowStorage<'a, T, ClonePolicy> for CloneStorage<'a, T>
+where
+  T: Clone + cower::ToOwned<ClonePolicy, Owned = T> + 'a,
+{
   #[inline]
   fn borrowed(value: &'a T) -> Self {
     Self::borrowed(value)
@@ -262,7 +415,10 @@ impl<'a, T: Clone + 'a> cower::CowStorage<'a, T, ClonePolicy> for CloneStorage<'
   }
 }
 
-impl<'a, T: Clone + 'a> cower::OwnedStorage<'a, T, ClonePolicy> for CloneStorage<'a, T> {
+impl<'a, T> cower::OwnedStorage<'a, T, ClonePolicy> for CloneStorage<'a, T>
+where
+  T: Clone + cower::ToOwned<ClonePolicy, Owned = T> + 'a,
+{
   #[inline]
   fn into_owned(self) -> T {
     match self.inner {
