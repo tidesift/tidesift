@@ -13,3 +13,11 @@ extern crate std;
 
 pub use cower;
 pub use jiff;
+
+pub mod id;
+pub mod name;
+pub mod time;
+
+pub use id::{ClonePolicy, CloneStorage, IdCow, Identifiable};
+pub use name::{ColumnName, FieldName, InvalidByte, InvalidNameError, PipelineName, TableName};
+pub use time::{EventEnvelope, SignedDuration, Span, Timestamp};
