@@ -45,5 +45,5 @@ export MIRIFLAGS="-Zmiri-strict-provenance -Zmiri-disable-isolation -Zmiri-symbo
 # No `--all-targets`: it would interpret the criterion benches, which are measurement code and not
 # code under test. The default selection runs the unit tests, the integration tests and the
 # doctests, and only builds the examples.
-cargo miri test --target "$TARGET" --all-features
-cargo miri test --target "$TARGET" --no-default-features
+cargo miri test -p tidesift-core -p tidesift --target "$TARGET" --all-features
+cargo miri test -p tidesift-core -p tidesift --target "$TARGET" --no-default-features

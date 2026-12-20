@@ -1,0 +1,32 @@
+[package]
+name = "tidesift"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+homepage.workspace = true
+license.workspace = true
+documentation = "https://docs.rs/tidesift"
+description = "Market-data archiving and exchange indexing facade built on tidesift-core"
+readme = "README.md"
+keywords = ["market-data", "exchange", "indexing", "trading", "no-std"]
+categories = ["no-std", "no-std::no-alloc", "finance"]
+
+[features]
+default = ["std"]
+std = ["tidesift-core/std"]
+alloc = ["tidesift-core/alloc"]
+serde = ["tidesift-core/serde"]
+
+[dependencies]
+tidesift-core.workspace = true
+
+[lints]
+workspace = true
+
+[lib]
+bench = false
+
+[package.metadata.docs.rs]
+all-features = true
+rustdoc-args = ["--cfg", "docsrs"]

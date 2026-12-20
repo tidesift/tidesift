@@ -1,0 +1,43 @@
+[package]
+name = "tidesift-core"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+homepage.workspace = true
+license.workspace = true
+documentation = "https://docs.rs/tidesift-core"
+description = "Shared no_std wire frame headers, exchange lifecycle markers, deduplication keys, and canonical dataset contracts for TideSift and TideFlow"
+readme = "README.md"
+keywords = ["market-data", "exchange", "indexing", "trading", "no-std"]
+categories = ["no-std", "no-std::no-alloc", "encoding", "finance"]
+
+[features]
+default = ["std"]
+std = ["thiserror/std", "serde?/std"]
+alloc = ["serde?/alloc"]
+serde = ["dep:serde"]
+
+[dependencies]
+serde = { workspace = true, optional = true }
+thiserror.workspace = true
+xxhash-rust.workspace = true
+
+[dev-dependencies]
+criterion.workspace = true
+serde_json.workspace = true
+
+[lints]
+workspace = true
+
+[lib]
+bench = false
+
+[[bench]]
+name = "frame_header"
+path = "benches/frame_header.rs"
+harness = false
+
+[package.metadata.docs.rs]
+all-features = true
+rustdoc-args = ["--cfg", "docsrs"]
