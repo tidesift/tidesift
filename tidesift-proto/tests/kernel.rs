@@ -594,14 +594,12 @@ fn async_market_source_public_api() {
       ready(Ok(()))
     }
 
-    fn next_item(&mut self) -> impl Future<Output = NextItem<u64, u64, Self::Error>> {
-      async move {
-        let item = self
-          .0
-          .take()
-          .map(|v| SourceItem::Event(EventEnvelope::new(None, Timestamp::UNIX_EPOCH, v, v)));
-        Ok(item)
-      }
+    async fn next_item(&mut self) -> NextItem<u64, u64, Self::Error> {
+      let item = self
+        .0
+        .take()
+        .map(|v| SourceItem::Event(EventEnvelope::new(None, Timestamp::UNIX_EPOCH, v, v)));
+      Ok(item)
     }
   }
 
