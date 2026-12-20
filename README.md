@@ -1,5 +1,10 @@
 <div align="center">
-<h1>TideSift</h1>
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/tidesift/tidesift/main/art/logo-white-ink.svg">
+    <source media="(prefers-color-scheme: light)" srcset="https://raw.githubusercontent.com/tidesift/tidesift/main/art/logo-dark-ink.svg">
+    <img alt="TideSift" src="https://raw.githubusercontent.com/tidesift/tidesift/main/art/logo-slate.png" height="140">
+  </picture>
+  <h1>TideSift</h1>
 </div>
 <div align="center">
 

@@ -1,4 +1,11 @@
-# `tidesift-proto`
+<div align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/tidesift/tidesift/main/art/logo-white-ink.svg">
+    <source media="(prefers-color-scheme: light)" srcset="https://raw.githubusercontent.com/tidesift/tidesift/main/art/logo-dark-ink.svg">
+    <img alt="TideSift" src="https://raw.githubusercontent.com/tidesift/tidesift/main/art/logo-slate.png" height="140">
+  </picture>
+  <h1><code>tidesift-proto</code></h1>
+</div>
 
 Core `#![no_std]` protocol traits and foundation types for TideSift market data pipelines.
 
