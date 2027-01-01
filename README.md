@@ -145,3 +145,4 @@ Copyright (c) 2021 TideSift Authors.
 [crates-url]: https://crates.io/crates/template-rs
 [codecov-url]: https://app.codecov.io/gh/tidesift/tidesift/
 
+
